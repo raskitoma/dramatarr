@@ -145,6 +145,11 @@
     "noResultsHint": "Prueba con otra grafía, o pídela por título abajo.",
     "indexerSilent": "No pudimos consultar el indexador.",
     "indexerSilentHint": "DramaDex está configurado pero no respondió. Puedes pedir el título por nombre aquí abajo.",
+    "loadMore": "Cargar más",
+    "loadingMore": "Cargando…",
+    "loadMoreFailed": "No pudimos cargar más resultados. Los que ya ves siguen aquí.",
+    "loadMoreExpired": "Estos resultados ya vencieron. Vuelve a buscar para verlos desde el principio.",
+    "searchAgain": "Buscar de nuevo",
     "ask": "Pedir",
     "asked": "Pedimos «{{title}}».",
     "alreadyAsked": "«{{title}}» ya estaba en tu lista.",
@@ -1012,7 +1017,9 @@
     "DRAMADEX_UNAUTHORIZED": "DramaDex rechazó la clave.",
     "DRAMADEX_UNREACHABLE": "No pudimos alcanzar DramaDex. Revisa la dirección y que el contenedor esté arriba.",
     "DRAMADEX_PERSON_PHOTO_NOT_FOUND": "DramaDex no tiene foto de esa persona.",
-    "IMAGE_NOT_FOUND": "No encontramos esa imagen."
+    "IMAGE_NOT_FOUND": "No encontramos esa imagen.",
+    "REPORT_NOT_CLOSED": "Solo se pueden borrar los reportes cerrados.",
+    "REQUEST_SEARCH_EXPIRED": "Estos resultados ya vencieron. Vuelve a buscar para verlos desde el principio."
   },
   "time": {
     "justNow": "hace un momento",

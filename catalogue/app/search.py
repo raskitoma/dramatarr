@@ -17,7 +17,9 @@ an indexer, where the caller usually already knows the name.
     2. FTS with every term required  (precise)
     3. FTS with any term matching, ranked  (broad)
 
-Ties are resolved by tier, then by FTS rank. Tier 1 is what guarantees that
+Ties are resolved by tier, then by FTS rank, then by title id -- the last so
+the order is identical on every request, because search pages by position.
+Tier 1 is what guarantees that
 searching an exact title returns THAT title first even when five near-identical
 siblings share most of its words.
 """
@@ -196,7 +198,10 @@ def exact_ids(session: Session, query: str) -> list[int]:
         ),
         {"q": normalised},
     ).all()
-    return [r[0] for r in rows]
+    # Sorted, because UNION promises no order on either dialect: two titles that both
+    # match exactly would otherwise swap places between two requests, and a caller
+    # paginating by position would see one of them twice and the other never.
+    return sorted({r[0] for r in rows})
 
 
 def _fts_ids(session: Session, expression: str, limit: int) -> list[int]:
@@ -204,7 +209,10 @@ def _fts_ids(session: Session, expression: str, limit: int) -> list[int]:
         rows = session.execute(
             text(
                 f"SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH :q"
-                " ORDER BY rank LIMIT :limit"
+                # rowid breaks ties in rank. Without it FTS5 orders equal ranks
+                # however the index happens to yield them, and search pages by
+                # POSITION -- an unstable tie duplicates or skips a row across pages.
+                " ORDER BY rank, rowid LIMIT :limit"
             ),
             {"q": expression, "limit": limit},
         ).all()

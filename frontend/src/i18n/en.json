@@ -145,6 +145,11 @@
     "noResultsHint": "Try another spelling, or request it by title below.",
     "indexerSilent": "We could not reach the indexer.",
     "indexerSilentHint": "DramaDex is configured but did not answer. You can still ask for the title by name below.",
+    "loadMore": "Load more",
+    "loadingMore": "Loading…",
+    "loadMoreFailed": "We couldn't load more results. The ones you already see are still here.",
+    "loadMoreExpired": "These results have expired. Search again to see them from the top.",
+    "searchAgain": "Search again",
     "ask": "Request",
     "asked": "Requested “{{title}}”.",
     "alreadyAsked": "“{{title}}” was already on your list.",
@@ -1012,7 +1017,9 @@
     "DRAMADEX_UNAUTHORIZED": "DramaDex rejected the API key.",
     "DRAMADEX_UNREACHABLE": "Could not reach DramaDex. Check the address and that the container is up.",
     "DRAMADEX_PERSON_PHOTO_NOT_FOUND": "DramaDex has no photo for that person.",
-    "IMAGE_NOT_FOUND": "We could not find that image."
+    "IMAGE_NOT_FOUND": "We could not find that image.",
+    "REPORT_NOT_CLOSED": "Only closed reports can be deleted.",
+    "REQUEST_SEARCH_EXPIRED": "These results have expired. Search again to see them from the top."
   },
   "time": {
     "justNow": "just now",

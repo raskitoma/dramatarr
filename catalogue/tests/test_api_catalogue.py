@@ -397,3 +397,89 @@ def test_search_pagination_keeps_walking_the_ranked_list(client) -> None:
         return
     second = get(c, f"/titles?q=billionaire&limit=2&cursor={first['next_cursor']}").json()
     assert {i["id"] for i in first["items"]}.isdisjoint({i["id"] for i in second["items"]})
+
+
+def _ingest_names(Sess, names) -> list[int]:
+    from sqlalchemy import select
+
+    from app.search import reindex
+
+    with Sess() as session:
+        source = session.scalar(select_source(session, "dramabox"))
+        studio = source.studios[0]
+        for name in names:
+            ingest_record(
+                session, source, studio,
+                SourceRecord(external_id=name.lower().replace(" ", "-"), title=name),
+            )
+        session.commit()
+        reindex(session)
+        return [
+            t.id for t in session.scalars(
+                select(Title).where(Title.primary_title.in_(list(names)))
+            )
+        ]
+
+
+def _walk(c, path: str) -> list[int]:
+    ids: list[int] = []
+    cursor = None
+    for _ in range(50):
+        url = path + (f"&cursor={cursor}" if cursor else "")
+        response = get(c, url)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        ids.extend(item["id"] for item in body["items"])
+        cursor = body["next_cursor"]
+        if not cursor:
+            break
+    return ids
+
+
+def test_search_cursor_walks_every_page_without_repeating_or_skipping(client) -> None:
+    """Page two of a search used to be a 400: the search cursor was decoded as a
+    keyset pair. Equal-rank ties must also come back in the same order every time,
+    or position-based pages duplicate one row and lose another."""
+    c, Sess = client
+    # Same shape, same length: FTS rank ties between these are the norm, not the edge.
+    names = [f"Zephyrine Saga {n}" for n in range(1, 8)]
+    ids = _ingest_names(Sess, names)
+
+    walked = _walk(c, "/titles?q=zephyrine&limit=2")
+    assert len(walked) == len(set(walked)), "a row repeated across pages"
+    assert sorted(walked) == sorted(ids), "a row was skipped across pages"
+    assert walked == _walk(c, "/titles?q=zephyrine&limit=3"), "order differs between runs"
+    once = get(c, "/titles?q=zephyrine&limit=50").json()
+    assert [i["id"] for i in once["items"]] == walked
+    # Equal ranks are broken by id, so the order is the same on every request.
+    assert walked == sorted(walked)
+
+
+def test_search_exact_tier_ties_are_ordered_by_id(client) -> None:
+    _, Sess = client
+    ids = _ingest_names(Sess, ["Quillon Vow"])
+    with Sess() as session:
+        from app.models import TitleAlias
+        from app.normalize import normalize_title
+        from app.search import exact_ids
+
+        other = _ingest_names(Sess, ["Quillon Vow Returns"])[0]
+        session.add(TitleAlias(title_id=other, alias="Quillon Vow",
+                               normalized_alias=normalize_title("Quillon Vow")))
+        session.commit()
+        assert exact_ids(session, "Quillon Vow") == sorted([ids[0], other])
+
+
+def test_search_page_is_not_cut_short_by_a_filtered_row(client) -> None:
+    """Filtering after slicing made a window holding a delisted id come back short,
+    and a short page reported the end of the results."""
+    c, Sess = client
+    names = [f"Marrowind Tale {n}" for n in range(1, 6)]
+    ids = _ingest_names(Sess, names)
+    with Sess() as session:
+        title = session.get(Title, min(ids))
+        title.delisted_at = datetime.now(UTC)
+        session.commit()
+
+    walked = _walk(c, "/titles?q=marrowind&limit=2")
+    assert sorted(walked) == sorted(ids)[1:]

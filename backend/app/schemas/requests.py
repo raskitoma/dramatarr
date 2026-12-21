@@ -79,6 +79,17 @@ class RequestSearchResults(APIModel):
     #: title by name in that state — the free-text path does not depend on any provider.
     configured: bool = True
     results: list[RequestCandidate] = Field(default_factory=list)
+    #: Whether another page follows this one (`hasMore`). Ask for it with
+    #: `offset = offset + limit` and the same `limit` — the merged order is built per page size.
+    has_more: bool = False
+    offset: int = 0
+    #: The page size actually applied. A literal, not `DEFAULT_SEARCH_LIMIT`: the service
+    #: imports this module, so importing it back would be a cycle.
+    limit: int = 10
+    #: The id of the ranked list this page was cut from, present when `hasMore`. Send it back
+    #: as `snapshot` with the next `offset`: the server then slices that same list, or answers
+    #: 409 `REQUEST_SEARCH_EXPIRED` once it is gone — never a page from a re-ranked list.
+    snapshot: str | None = None
 
 
 # --- Asking ------------------------------------------------------------------------------------
