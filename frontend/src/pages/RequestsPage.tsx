@@ -29,6 +29,8 @@ import {
   useCreateRequest,
   useMyRequests,
   useRequestSearch,
+  useRestartRequestSearch,
+  REQUEST_SEARCH_EXPIRED,
   type RequestCandidate,
   type RequestStatus,
   type SeriesRequest,
@@ -104,6 +106,7 @@ export function RequestsPage() {
   }, [input])
 
   const search = useRequestSearch(query, true)
+  const restartSearch = useRestartRequestSearch(query, true)
   const mine = useMyRequests()
 
   /* Opening this page is reading the news, so it clears the alert — there is nothing left to
@@ -123,16 +126,43 @@ export function RequestsPage() {
   const cancel = useCancelRequest()
 
   const active = query.length >= MIN_QUERY_LENGTH
-  const results = active ? (search.data?.results ?? []) : []
+  const pages = active ? search.data?.pages : undefined
+  /* Every page loaded so far, flattened in the server's order. De-duplicated by key anyway:
+     the server's order is stable, but a refetch after a request is filed re-reads each page,
+     and a card that moved between two of them must not render twice under one React key. */
+  const results = useMemo(() => {
+    const seen = new Set<string>()
+    const out: RequestCandidate[] = []
+    for (const page of pages ?? []) {
+      for (const candidate of page.results) {
+        if (seen.has(candidate.key)) continue
+        seen.add(candidate.key)
+        out.push(candidate)
+      }
+    }
+    return out
+  }, [pages])
+  /** Whether the indexer is set up and who answered come from the first page — they describe
+   *  the search, not one page of it. */
+  const first = pages?.[0]
+  /* A failed "load more" keeps what is already on screen and says so beside the button. Only a
+     failure of the search itself replaces the results with the error state. */
+  const nextPageFailed = search.isFetchNextPageError
+  /* The server no longer holds the list page one was cut from. Retrying the same page would
+     fail the same way, and quietly cutting it from a fresh ranking could repeat or skip cards,
+     so the only way on is to search again from the top. */
+  const searchExpired = nextPageFailed &&
+    search.error instanceof ApiRequestError && search.error.code === REQUEST_SEARCH_EXPIRED
+  const searchFailed = search.isError && !nextPageFailed
 
   /** True once the query has been answered and there is genuinely nothing to show. */
-  const emptyAnswer = active && !search.isFetching && !search.isError && results.length === 0
+  const emptyAnswer = active && !search.isFetching && !searchFailed && results.length === 0
   /* Configured but nobody answered. `providers` names who actually replied, so an empty list
      beside a configured indexer is an outage — a dead container, a rotated key, a 5xx. It used
      to render as "no encontramos nada, prueba con otra grafía", which blames the member's
      spelling for a title the household may already own. */
-  const indexerSilent = emptyAnswer && (search.data?.configured ?? false) &&
-    (search.data?.providers.length ?? 0) === 0
+  const indexerSilent = emptyAnswer && (first?.configured ?? false) &&
+    (first?.providers.length ?? 0) === 0
 
   const ask = (body: Parameters<typeof create.mutate>[0], label: string) => {
     create.mutate(body, {
@@ -195,14 +225,14 @@ export function RequestsPage() {
         </Field>
       </form>
 
-      {search.data && !search.data.configured && active ? (
+      {first && !first.configured ? (
         <p className={styles.notice} role="status">
           {t('requests.noProviders')}
         </p>
       ) : null}
 
       <section className={styles.results} aria-busy={search.isFetching} aria-live="polite">
-        {search.isError ? (
+        {searchFailed ? (
           <ErrorState error={search.error} onRetry={() => void search.refetch()} />
         ) : null}
 
@@ -229,6 +259,32 @@ export function RequestsPage() {
               </li>
             ))}
           </ul>
+        ) : null}
+
+        {results.length > 0 && searchExpired ? (
+          <div className={styles.loadMoreError} role="alert">
+            <p>{t('requests.loadMoreExpired')}</p>
+            <Button variant="secondary" size="sm" onClick={() => void restartSearch()}>
+              {t('requests.searchAgain')}
+            </Button>
+          </div>
+        ) : results.length > 0 && nextPageFailed ? (
+          <div className={styles.loadMoreError} role="alert">
+            <p>{t('requests.loadMoreFailed')}</p>
+            <Button variant="secondary" size="sm" onClick={() => void search.fetchNextPage()}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        ) : results.length > 0 && search.hasNextPage ? (
+          <div className={styles.loadMore}>
+            <Button
+              variant="secondary"
+              loading={search.isFetchingNextPage}
+              onClick={() => void search.fetchNextPage()}
+            >
+              {search.isFetchingNextPage ? t('requests.loadingMore') : t('requests.loadMore')}
+            </Button>
+          </div>
         ) : null}
 
         {indexerSilent ? (
