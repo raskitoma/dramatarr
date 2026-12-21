@@ -1,8 +1,8 @@
 """Alembic environment.
 
-Runs in async mode against the same URL the application uses, and always with
-`render_as_batch=True` — SQLite cannot ALTER a column in place, so every future migration
-has to go through Alembic's table-rebuild path.
+Runs in async mode against the same URL the application uses. ``render_as_batch`` is
+enabled for SQLite only — it cannot ALTER a column in place, so migrations go through
+Alembic's table-rebuild path. Postgres handles ALTER natively and batch mode is not needed.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import context
 from app import models  # noqa: F401  imported for its side effect: registers every mapper
 from app.config import get_settings
+from app.db import is_sqlite_url, normalize_async_database_url, normalize_sync_database_url
 from app.models import Base
 
 config = context.config
@@ -35,12 +36,13 @@ def database_url() -> str:
 
 
 def run_migrations_offline() -> None:
+    url = normalize_sync_database_url(database_url())
     context.configure(
-        url=database_url(),
+        url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        render_as_batch=True,
+        render_as_batch=is_sqlite_url(url),
         compare_type=True,
     )
     with context.begin_transaction():
@@ -48,10 +50,11 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    url = str(connection.engine.url)
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
-        render_as_batch=True,
+        render_as_batch=is_sqlite_url(url),
         compare_type=True,
     )
     with context.begin_transaction():
@@ -59,7 +62,8 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    engine = create_async_engine(database_url(), poolclass=pool.NullPool, future=True)
+    url = normalize_async_database_url(database_url())
+    engine = create_async_engine(url, poolclass=pool.NullPool, future=True)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(do_run_migrations)

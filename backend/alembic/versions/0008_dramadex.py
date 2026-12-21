@@ -35,8 +35,12 @@ depends_on: str | None = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("series") as batch:
-        batch.add_column(sa.Column("dramadex_id", sa.Integer(), nullable=True))
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.add_column(sa.Column("dramadex_id", sa.Integer(), nullable=True))
+    else:
+        op.add_column("series", sa.Column("dramadex_id", sa.Integer(), nullable=True))
     op.create_index("ix_series_dramadex_id", "series", ["dramadex_id"])
 
     op.create_table(
@@ -85,5 +89,9 @@ def downgrade() -> None:
     op.drop_index("ix_series_cast_series_id", table_name="series_cast")
     op.drop_table("series_cast")
     op.drop_index("ix_series_dramadex_id", table_name="series")
-    with op.batch_alter_table("series") as batch:
-        batch.drop_column("dramadex_id")
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.drop_column("dramadex_id")
+    else:
+        op.drop_column("series", "dramadex_id")

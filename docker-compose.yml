@@ -16,7 +16,7 @@ services:
     environment:
       DRAMATARR_SECRET_KEY: ${DRAMATARR_SECRET_KEY:?set DRAMATARR_SECRET_KEY in .env}
       DRAMATARR_ENVIRONMENT: production
-      DRAMATARR_DATABASE_URL: sqlite+aiosqlite:////data/dramatarr.db
+      DRAMATARR_DATABASE_URL: ${DRAMATARR_DATABASE_URL:-sqlite+aiosqlite:////data/dramatarr.db}
       DRAMATARR_LIBRARY_ROOT: /library
       DRAMATARR_DATA_DIR: /data
       DRAMATARR_CATALOGUE_URL: http://catalogue:8080
@@ -70,6 +70,9 @@ services:
         target: /incoming
         bind:
           create_host_path: false
+    networks:
+      - default
+      - catalogue_database
     expose:
       - "8000"
     healthcheck:

@@ -7,6 +7,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     Float,
@@ -347,7 +348,7 @@ class MediaFile(Base):
         String(32), ForeignKey("episodes.id", ondelete="CASCADE"), nullable=True, index=True
     )
     path: Mapped[str] = mapped_column(String(1000), unique=True, index=True, nullable=False)
-    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     mtime: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
     container: Mapped[str | None] = mapped_column(String(32), nullable=True)
