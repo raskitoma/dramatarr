@@ -168,6 +168,54 @@ async def test_a_complete_scan_forgets_folders_that_are_gone(
     assert all("Beta" not in row.rel_path for row in rows)
 
 
+async def test_a_scoped_scan_merges_directory_mtimes(db: AsyncSession, library: Path) -> None:
+    from app.services.scanner.scan import scan_library
+
+    await scan(db)
+    before = {
+        row.rel_path: row.mtime for row in (await db.execute(select(ScanDirectory))).scalars()
+    }
+    rel_path = "Alpha (2025)/Season 01"
+    folder = library / rel_path
+    new_folder = folder / "Extras"
+    new_folder.mkdir()
+    updated_mtime = before[rel_path] + 10
+    os.utime(folder, (updated_mtime, updated_mtime))
+
+    await scan_library(db, path=rel_path, incremental=False)
+
+    after = {
+        row.rel_path: row.mtime for row in (await db.execute(select(ScanDirectory))).scalars()
+    }
+    assert after == {
+        **before,
+        rel_path: folder.stat().st_mtime,
+        f"{rel_path}/Extras": new_folder.stat().st_mtime,
+    }
+    assert after[rel_path] != before[rel_path]
+
+
+async def test_a_complete_scoped_scan_forgets_only_vanished_folders_in_scope(
+    db: AsyncSession, library: Path
+) -> None:
+    from app.services.scanner.scan import scan_library
+
+    scope = "Alpha (2025)/Season 01"
+    vanished = f"{scope}/Extras"
+    sibling = "Alpha (2025)/Season 010"
+    (library / vanished).mkdir()
+    (library / sibling).mkdir()
+    await scan(db)
+    before = set((await db.scalars(select(ScanDirectory.rel_path))).all())
+    assert {scope, vanished, sibling} <= before
+
+    (library / vanished).rmdir()
+    await scan_library(db, path=scope, incremental=False)
+
+    after = set((await db.scalars(select(ScanDirectory.rel_path))).all())
+    assert after == before - {vanished}
+
+
 async def test_full_overrides_incremental(db: AsyncSession, library: Path) -> None:
     """`full` means re-examine everything; asking for both is asking for the thorough one."""
     from app.services.scanner.scan import scan_library

@@ -317,6 +317,87 @@ def is_listing_url(url: str) -> bool:
 #: set stops growing. Bounded so a pathological listing cannot loop forever.
 MAX_PASSES = 6
 
+#: An incremental run stops after this many CONSECUTIVE browse pages that hold
+#: nothing it needs. Consecutive, and more than one, because the listing is
+#: shuffled: a single all-known page is ordinary sampling noise, not the end.
+STALE_PAGE_LIMIT = 3
+#: Hard ceiling on browse pages per incremental run, whatever they contain.
+INCREMENTAL_MAX_PAGES = 30
+
+
+def _discover_incremental(ctx: Ctx) -> Iterator[Ref]:
+    """One bounded pass that hands over only titles not already known.
+
+    The old early stop asked "did this page add anything to THIS RUN's seen
+    set?". On a shuffled listing the answer is always yes, so it never fired:
+    every nightly run walked all ~218 pages and re-fetched ~5,800 details.
+    Nothing compared a listed id against what the database already held.
+
+    `ctx.known_ids` is that comparison. The watermark is only a fallback for a
+    caller that could not supply it: it marks one title, and on a shuffled
+    listing that title can turn up on any page or none. "Could not supply" is
+    None, never an empty set -- empty means the database was asked and nothing
+    in it is fresh, and stopping at the watermark then would leave every stale
+    title unrefreshed.
+    """
+    supplied: set[str] | None = getattr(ctx, "known_ids", None)
+    known: set[str] = supplied or set()
+    stop_at = ctx.watermark if supplied is None else None
+    seen: set[str] = set()
+    newest: str | None = None
+    yielded = skipped = pages = stale_pages = 0
+
+    def finish() -> None:
+        state = getattr(ctx, "state", None)
+        if isinstance(state, dict):
+            state["skipped_known"] = state.get("skipped_known", 0) + skipped
+        if newest:
+            ctx.set_watermark(newest)
+
+    url: str | None = browse_url(1)
+    while url:
+        if ctx.cancelled():
+            return
+        result = ctx.fetcher.get(url, classify=classify)
+        if not result.ok:
+            return
+        raw = result.doc
+        pages += 1
+
+        new_here = 0
+        for record in parse_listing(raw):
+            external_id = record.external_id
+            if external_id in seen:
+                continue
+            seen.add(external_id)
+            if newest is None:
+                newest = external_id
+            if stop_at and external_id == stop_at:
+                # Caught up with the last run, as far as a single marker can say.
+                finish()
+                return
+            if external_id in known:
+                skipped += 1
+                continue
+            new_here += 1
+            yielded += 1
+            yield Ref(external_id=external_id, url=f"{BASE_URL}/drama/{external_id}")
+            # Counts refs handed over, not ids seen: skipped titles cost
+            # nothing, and counting them would end the run before it reached
+            # anything new.
+            if ctx.max_items and yielded >= ctx.max_items:
+                finish()
+                return
+
+        ctx.progress(yielded, None, f"incremental page {pages}")
+
+        stale_pages = 0 if new_here else stale_pages + 1
+        if stale_pages >= STALE_PAGE_LIMIT or pages >= INCREMENTAL_MAX_PAGES:
+            break
+        url = next_page_url(raw)
+
+    finish()
+
 
 def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
     """Walk the browse tree, newest first, following `rel="next"`.
@@ -329,15 +410,18 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
     silently under-collects and reports success.
 
     Full runs therefore repeat passes until a whole pass adds nothing new.
-    Incremental runs do one pass and stop early, because they only need what
-    appeared since the watermark and the next full run will pick up any sampling
-    gap.
+    Incremental runs do one bounded pass and skip what is already known -- see
+    `_discover_incremental` -- because the next full run will pick up any
+    sampling gap.
     """
+    if mode is Mode.INCREMENTAL:
+        yield from _discover_incremental(ctx)
+        return
+
     seen: set[str] = set()
     newest: str | None = None
-    passes = 1 if mode is Mode.INCREMENTAL else MAX_PASSES
 
-    for pass_number in range(passes):
+    for pass_number in range(MAX_PASSES):
         added = 0
         url = browse_url(1)
         pages = 0
@@ -354,14 +438,12 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
             raw = result.doc
             pages += 1
 
-            fresh = 0
             for record in parse_listing(raw):
                 if record.external_id in seen:
                     continue
                 seen.add(record.external_id)
                 if newest is None:
                     newest = record.external_id
-                fresh += 1
                 added += 1
                 yield Ref(external_id=record.external_id,
                           url=f"{BASE_URL}/drama/{record.external_id}")
@@ -371,11 +453,6 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
                     return
 
             ctx.progress(len(seen), None, f"pass {pass_number + 1} page {pages}")
-
-            # Incremental has caught up with what the last run already saw.
-            if mode is Mode.INCREMENTAL and ctx.watermark and fresh == 0:
-                break
-
             url = next_page_url(raw)
 
         if added == 0:

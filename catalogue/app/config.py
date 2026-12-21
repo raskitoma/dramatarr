@@ -29,6 +29,18 @@ class Settings(BaseSettings):
     # Cap on items ingested by a full_catalog run. 0 means uncapped.
     max_items: int = 50
 
+    # INCREMENTAL runs skip the detail fetch for any title this source already
+    # holds and saw (TitleSource.last_seen) within this many days. Without it
+    # NetShort and GoodShort re-fetched their whole catalogues nightly.
+    # 0 disables the skip.
+    incremental_fresh_days: int = 7
+    # Cap on titles fetched by one incremental run. 0 means uncapped.
+    incremental_max_items: int = 250
+    # Wall-clock budget per run, in seconds. A run that spends it stops
+    # cooperatively and is recorded FAILED with its partial stats. 0 = unlimited.
+    max_run_seconds: int = 3600
+    full_max_run_seconds: int = 21600
+
     # Raw response archive: how many historical payloads to keep per URL.
     archive_keep_versions: int = 1
 

@@ -51,9 +51,13 @@ class Scheduled:
 #:
 #: A capability that runs only in a mode nobody triggers is a capability that
 #: does not run. So these two are weekly and staggered onto different days,
-#: because a full pass is hours of origin load, not minutes. DramaBox and
-#: GoodShort stay operator-triggered: their incremental discovery already walks
-#: their whole tree, so there is no measured gap to close and no reason to spend
+#: because a full pass is hours of origin load, not minutes.
+#:
+#: GoodShort joined them once its incremental pass was bounded (30 browse
+#: pages, or 3 consecutive pages holding nothing new): anything listed deeper
+#: than that is reachable only by a full pass, which is the same gap again.
+#: DramaBox stays operator-triggered: its incremental discovery still walks
+#: its whole tree, so there is no measured gap to close and no reason to spend
 #: the requests.
 SCHEDULE: tuple[Scheduled, ...] = (
     # First, before anything crawls: if a source has changed its mind about
@@ -71,10 +75,12 @@ SCHEDULE: tuple[Scheduled, ...] = (
     # catalogue silently stays at whatever a manual run left behind.
     Scheduled("netshort", JobType.INCREMENTAL),
     # Weekly full passes, on separate days so two multi-hour crawls never share
-    # a night. Tuesday and Thursday are arbitrary but fixed -- what matters is
-    # that they do not collide with each other or with the Monday roster job.
+    # a night. Tuesday, Thursday and Saturday are arbitrary but fixed -- what
+    # matters is that they do not collide with each other or with the Monday
+    # roster job.
     Scheduled("reelshort", JobType.FULL_CATALOG, weekday=1),
     Scheduled("netshort", JobType.FULL_CATALOG, weekday=3),
+    Scheduled("goodshort", JobType.FULL_CATALOG, weekday=5),
     # Weekly, not daily: the roster is 229 curated pages that change slowly,
     # and it is the expensive job in this list. Monday.
     Scheduled("reelshort", JobType.ACTOR_ROSTER, weekday=0),

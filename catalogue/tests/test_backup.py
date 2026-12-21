@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from unittest.mock import MagicMock, call
 
 import pytest
 from sqlalchemy import create_engine
@@ -182,6 +183,78 @@ def test_backup_works_on_a_sqlite_url(live, tmp_path) -> None:
     assert manifest["counts"]["title"] == 25
 
 
+def test_postgresql_copy_and_verify_share_a_read_only_repeatable_read_transaction(
+    monkeypatch,
+) -> None:
+    from app.jobs import migrate_engine
+
+    source, target = MagicMock(), MagicMock()
+    conn = source.begin.return_value.__enter__.return_value
+    conn.dialect.name = "postgresql"
+    session_factory = MagicMock()
+    session = session_factory.return_value.__enter__.return_value
+    copy = MagicMock()
+    verify_counts = MagicMock(return_value={"mismatches": {}})
+    calls = MagicMock()
+    calls.attach_mock(source, "source")
+    calls.attach_mock(copy, "copy")
+    calls.attach_mock(verify_counts, "verify")
+    monkeypatch.setattr(migrate_engine, "create_engine", MagicMock(side_effect=[source, target]))
+    monkeypatch.setattr(migrate_engine, "Session", session_factory)
+    monkeypatch.setattr(migrate_engine, "_copy_database", copy)
+    monkeypatch.setattr(migrate_engine, "_verify", verify_counts)
+
+    assert migrate_engine.copy_and_verify("postgresql://localhost/catalogue", "sqlite://") == {
+        "mismatches": {},
+    }
+
+    source.begin.assert_called_once_with()
+    session_factory.assert_called_once_with(conn, future=True)
+    calls.assert_has_calls([
+        call.source.begin().__enter__(),
+        call.source.begin().__enter__().exec_driver_sql(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+        ),
+        call.copy(session, target, progress=None),
+        call.verify(session, target),
+        call.source.begin().__exit__(None, None, None),
+    ])
+
+
+def test_engine_backup_manifest_uses_one_snapshot_during_writes(live, tmp_path, monkeypatch) -> None:
+    from app.jobs import migrate_engine
+    from app.jobs.backup import _backup_to_sqlite
+
+    source_url = f"sqlite:///{live}"
+    writer_engine = create_engine(source_url)
+    with writer_engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode = WAL").scalar() == "wal"
+
+    def write_during_copy(table, _copied, _total):
+        if table == "source":
+            with Session(writer_engine) as writer:
+                writer.add(Source(id=2, key="reelshort", base_url="https://b.test"))
+                writer.add(Title(primary_title="New Drama", normalized_title="new drama"))
+                writer.commit()
+
+    copy_and_verify = migrate_engine.copy_and_verify
+
+    def copy_with_writer(source_url, target_url):
+        return copy_and_verify(source_url, target_url, progress=write_during_copy)
+
+    monkeypatch.setattr(migrate_engine, "copy_and_verify", copy_with_writer)
+    try:
+        manifest = _backup_to_sqlite(source_url, tmp_path / "backups", keep=7)
+        assert manifest["verified"] is True
+        assert manifest["mismatches"] == {}
+        assert manifest["counts"]["title"] == 25
+        with writer_engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM source").scalar() == 2
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM title").scalar() == 26
+    finally:
+        writer_engine.dispose()
+
+
 def test_a_non_sqlite_url_is_not_rejected_outright() -> None:
     """The Postgres move silently broke the daily backup: the job raised
     "backup is only implemented for SQLite" and the scheduler recorded a failed
@@ -226,6 +299,6 @@ def test_the_engine_copier_pages_in_a_defined_order() -> None:
 
     from app.jobs import migrate_engine
 
-    source = inspect.getsource(migrate_engine.copy_database)
+    source = inspect.getsource(migrate_engine._copy_database)
     assert "order_by" in source, "paged reads must be ordered"
     assert "primary_key" in source, "order by the primary key, not an arbitrary column"

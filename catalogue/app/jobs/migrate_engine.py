@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import create_engine, func, insert, select, text
+from sqlalchemy import create_engine, func, insert, inspect, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.models import Base
@@ -59,14 +60,38 @@ BATCH = 2000
 def copy_database(source_url: str, target_url: str, *, progress=None) -> dict:
     src_engine = create_engine(source_url, future=True)
     dst_engine = create_engine(target_url, future=True)
+    with Session(src_engine, future=True) as src:
+        return _copy_database(src, dst_engine, progress=progress)
 
+
+def copy_and_verify(source_url: str, target_url: str, *, progress=None) -> dict:
+    """Copy and verify against the same read-only source snapshot."""
+    src_engine = create_engine(source_url, future=True)
+    dst_engine = create_engine(target_url, future=True)
+    try:
+        with src_engine.begin() as conn:
+            if conn.dialect.name == "postgresql":
+                conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            elif conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("PRAGMA query_only = ON")
+                # sqlite3's legacy transaction mode does not BEGIN on a SELECT.
+                conn.exec_driver_sql("BEGIN")
+            with Session(conn, future=True) as src:
+                _copy_database(src, dst_engine, progress=progress)
+                return _verify(src, dst_engine)
+    finally:
+        src_engine.dispose()
+        dst_engine.dispose()
+
+
+def _copy_database(src: Session, dst_engine: Engine, *, progress=None) -> dict:
     stats: dict[str, int] = {}
     tables = {t.name: t for t in Base.metadata.sorted_tables}
 
     with dst_engine.begin() as conn:
         Base.metadata.create_all(conn)
 
-    with Session(src_engine, future=True) as src, Session(dst_engine, future=True) as dst:
+    with Session(dst_engine, future=True) as dst:
         for name in ORDER:
             table = tables.get(name)
             if table is None:
@@ -113,10 +138,10 @@ def copy_database(source_url: str, target_url: str, *, progress=None) -> dict:
 
 
 def _copy_alembic_version(src: Session, dst: Session) -> int:
-    try:
-        version = src.execute(text("SELECT version_num FROM alembic_version")).scalar()
-    except Exception:
+    # A failed SELECT would abort the PostgreSQL transaction used by verification.
+    if not inspect(src.connection()).has_table("alembic_version"):
         return 0
+    version = src.execute(text("SELECT version_num FROM alembic_version")).scalar()
     if not version:
         return 0
     dst.execute(
@@ -159,8 +184,13 @@ def verify(source_url: str, target_url: str) -> dict:
     """Compare row counts table by table. A migration nobody counted is a hope."""
     src_engine = create_engine(source_url, future=True)
     dst_engine = create_engine(target_url, future=True)
+    with Session(src_engine, future=True) as src:
+        return _verify(src, dst_engine)
+
+
+def _verify(src: Session, dst_engine: Engine) -> dict:
     report: dict[str, tuple[int, int]] = {}
-    with Session(src_engine, future=True) as src, Session(dst_engine, future=True) as dst:
+    with Session(dst_engine, future=True) as dst:
         for table in Base.metadata.sorted_tables:
             a = src.scalar(select(func.count()).select_from(table)) or 0
             b = dst.scalar(select(func.count()).select_from(table)) or 0

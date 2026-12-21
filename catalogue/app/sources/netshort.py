@@ -627,6 +627,31 @@ def _sitemap_locs(raw: RawDoc) -> list[str]:
     return re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", raw.body.decode("utf-8", "replace"))
 
 
+def _id_newer(a: str, b: str) -> bool:
+    """Is id `a` newer than id `b`?
+
+    Numeric when both are digit strings: the title-id pattern admits 15 to 25
+    digits, and as text a 20-digit id sorts BELOW a 19-digit one. Anything else
+    (a watermark written by hand, say) falls back to plain string order.
+    """
+    if a.isdigit() and b.isdigit():
+        return int(a) > int(b)
+    return a > b
+
+
+def _id_sort_key(ref: Ref) -> tuple[int, str]:
+    external_id = ref.external_id
+    return (int(external_id) if external_id.isdigit() else -1, external_id)
+
+
+def _note_skipped(ctx: Ctx, count: int) -> None:
+    """Report skipped-as-known titles for the run's stats, where the context
+    has somewhere to put them."""
+    state = getattr(ctx, "state", None)
+    if isinstance(state, dict):
+        state["skipped_known"] = state.get("skipped_known", 0) + count
+
+
 def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
     """Union of two routes, because neither is complete on its own.
 
@@ -640,6 +665,23 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
     seen: set[str] = set()
     newest: str | None = None
 
+    # INCREMENTAL only hands over what is new or due a refresh. It used to yield
+    # every id in every sitemap -- ~15,000 detail fetches a night at one request
+    # a second, so a "daily" run took about two days and never finished before
+    # the next was due. `known_ids` (titles this source saw recently) is the
+    # real filter; the watermark is only the fallback for a caller that could
+    # not supply one, because it cannot tell a stale title from a fresh one.
+    # "Could not supply" is None, never an empty set: empty means the database
+    # was asked and nothing in it is fresh, and a watermark floor then would
+    # skip every stale title exactly when all of them are due.
+    incremental = mode is Mode.INCREMENTAL
+    supplied: set[str] | None = getattr(ctx, "known_ids", None) if incremental else None
+    known: set[str] = supplied or set()
+    floor = ctx.watermark if incremental and supplied is None else None
+    stale_order: dict[str, int] = getattr(ctx, "stale_order", None) or {}
+    pending: list[Ref] = []
+    skipped = 0
+
     def emit(external_id: str, url: str | None = None) -> Ref | None:
         nonlocal newest
         if external_id in seen:
@@ -647,8 +689,10 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
         seen.add(external_id)
         # The MAXIMUM, not the first seen: sitemap order is not id order, so
         # taking the first stored the oldest id in the catalogue and published it
-        # as the source's progress marker on the dashboard.
-        if newest is None or external_id > newest:
+        # as the source's progress marker on the dashboard. Tracked over EVERY
+        # id seen, skipped ones included, or an incremental run that skips the
+        # newest titles as already known would walk the marker backwards.
+        if newest is None or _id_newer(external_id, newest):
             newest = external_id
         return Ref(external_id=external_id, url=url or watch_url_for(external_id))
 
@@ -680,17 +724,49 @@ def discover(ctx: Ctx, mode: Mode) -> Iterator[Ref]:
             if not external_id:
                 continue
             ref = emit(external_id)
-            if ref is not None:
-                yield ref
-                if ctx.max_items and len(seen) >= ctx.max_items:
-                    if newest:
-                        ctx.set_watermark(newest)
-                    return
+            if ref is None:
+                continue
+            if incremental:
+                if external_id in known or (
+                    floor and not _id_newer(external_id, floor)
+                ):
+                    skipped += 1
+                else:
+                    pending.append(ref)
+                continue
+            yield ref
+            if ctx.max_items and len(seen) >= ctx.max_items:
+                if newest:
+                    ctx.set_watermark(newest)
+                return
         ctx.progress(len(seen), None, "sitemaps")
 
     # Route (b). Incremental runs skip it: it exists to close a completeness gap,
     # and the next full run will.
-    if mode is Mode.INCREMENTAL:
+    if incremental:
+        _note_skipped(ctx, skipped)
+        # Ordered only after EVERY sitemap has been read. The cap counts refs
+        # handed over, so cutting in sitemap order would spend it on whichever
+        # stale titles the first file happens to list and never reach a title
+        # published yesterday in the last one.
+        #
+        # Never-seen titles go first, newest id first: ids are assigned in time
+        # order, so the highest are the new arrivals. Then the stale ones, the
+        # longest-unseen first. Ordering those by id too handed the cap to the
+        # same newest stale titles every night -- each refreshed, went stale
+        # again a window later and took its slot back -- and the older half of
+        # the catalogue was never reached. A refreshed title drops out of the
+        # queue instead, so the queue rotates.
+        pending.sort(key=_id_sort_key, reverse=True)
+        pending.sort(key=lambda ref: stale_order.get(ref.external_id, -1))
+        yielded = 0
+        for ref in pending:
+            if ctx.cancelled():
+                break
+            if ctx.max_items and yielded >= ctx.max_items:
+                break
+            yielded += 1
+            yield ref
         if newest:
             ctx.set_watermark(newest)
         return
