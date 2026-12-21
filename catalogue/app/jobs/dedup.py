@@ -157,6 +157,17 @@ def _queue(session: Session, survivor: int, loser: int, cluster: dict) -> bool:
     return True
 
 
+def _rejected(session: Session, survivor: int, loser: int) -> bool:
+    """Has an operator already refused exactly this merge?"""
+    return session.scalars(
+        select(TitleMerge.id).where(
+            TitleMerge.loser_id == loser,
+            TitleMerge.survivor_id == survivor,
+            TitleMerge.state == MergeState.REJECTED,
+        )
+    ).first() is not None
+
+
 def run_dedup(
     session: Session,
     *,
@@ -181,6 +192,7 @@ def run_dedup(
         "merged": 0,
         "absorbed": 0,
         "failed": 0,
+        "skipped_rejected": 0,
         "dry_run": dry_run,
     }
     plan: list[dict] = []
@@ -219,6 +231,15 @@ def run_dedup(
             continue
 
         for loser in losers:
+            if auto and _rejected(session, survivor, loser):
+                # An operator said no, and classification is a pure function of
+                # the stored keys, so this pair comes back with the same AUTO
+                # verdict every night. merge_titles refuses it -- correctly --
+                # but asking anyway logged a warning and counted a failure on
+                # every run, which is how a permanent decision came to look
+                # like a daily breakage.
+                stats["skipped_rejected"] += 1
+                continue
             if auto:
                 # Commit per PAIR, not per cluster. A cluster can have several
                 # losers, and a rollback undoes everything uncommitted in the

@@ -183,6 +183,12 @@ def _preserve_losing_title_as_alias(session: Session, survivor: Title,
         text("SELECT source_id FROM title_source WHERE title_id = :t LIMIT 1"),
         {"t": survivor.id},
     ).scalar()
+    # `source_id` is None when the survivor holds no title_source at all (an
+    # operator-created or fully unlinked row). That is allowed --
+    # title_alias.source_id is nullable -- and the alias is still worth keeping.
+    # The existence check below ignores source on purpose: NULLs are distinct in
+    # uq_title_alias, so the constraint alone would let a NULL-source alias be
+    # inserted again on every merge.
     exists = session.execute(
         text(
             "SELECT 1 FROM title_alias WHERE title_id = :t"
@@ -212,6 +218,84 @@ def _drop_from_search_index(session: Session, loser: int) -> None:
         session.execute(
             text("DELETE FROM title_search WHERE title_id = :t"), {"t": loser}
         )
+
+
+def _clear_title_merge_collisions(session: Session, survivor: int, loser: int) -> int:
+    """Remove `title_merge` rows the chain-flattening UPDATE would collide with.
+
+    That UPDATE rewrites every `(X, loser)` row to `(X, survivor)`, and
+    uq_title_merge_pair is exactly `(loser_id, survivor_id)`. So when X already
+    has a row against the survivor -- typically a PROPOSED pair the nightly job
+    queued -- the UPDATE raises IntegrityError and the whole merge rolls back,
+    every time it is retried. Returns how many rows were removed.
+
+    Which of the two goes is decided by what each row records, strongest first:
+
+      APPLIED   the audit record of a real merge, holding the captured links
+                `unmerge` needs to hand back;
+      REJECTED  an operator's decision that these are different shows;
+      PROPOSED  a suggestion nobody has acted on;
+      REVERTED  history.
+
+    The incoming `(X, loser)` row replaces the existing `(X, survivor)` row only
+    when it is STRICTLY stronger; on a tie the existing row stays. So a
+    rejection of X against the loser outlives a mere proposal of X against the
+    survivor -- the loser IS the survivor now, and dropping the rejection would
+    put a pair an operator already refused back on the review queue, or let the
+    nightly job merge it.
+    """
+    params = {
+        "survivor": survivor,
+        "loser": loser,
+        "applied": MergeState.APPLIED,
+        "rejected": MergeState.REJECTED,
+        "proposed": MergeState.PROPOSED,
+    }
+
+    def strength(alias: str) -> str:
+        return (
+            f"CASE {alias}.state WHEN :applied THEN 3 WHEN :rejected THEN 2"
+            " WHEN :proposed THEN 1 ELSE 0 END"
+        )
+
+    dropped = session.execute(
+        text(
+            "DELETE FROM title_merge WHERE id IN ("
+            "  SELECT held.id FROM title_merge held"
+            "  WHERE held.survivor_id = :survivor"
+            "    AND EXISTS ("
+            "      SELECT 1 FROM title_merge moved"
+            "      WHERE moved.survivor_id = :loser"
+            "        AND moved.loser_id = held.loser_id"
+            f"        AND {strength('moved')} > {strength('held')}"
+            "    )"
+            ")"
+        ),
+        params,
+    ).rowcount or 0
+    # Whatever still collides lost, or tied: the existing row is kept.
+    dropped += session.execute(
+        text(
+            "DELETE FROM title_merge WHERE id IN ("
+            "  SELECT dupe.id FROM title_merge dupe"
+            "  WHERE dupe.survivor_id = :loser AND EXISTS ("
+            "    SELECT 1 FROM title_merge keep"
+            "    WHERE keep.survivor_id = :survivor AND keep.loser_id = dupe.loser_id"
+            "  )"
+            ")"
+        ),
+        params,
+    ).rowcount or 0
+    # The reverse proposal, `(survivor, loser)`, would be rewritten into
+    # `(survivor, survivor)`: a title merged into itself.
+    dropped += session.execute(
+        text(
+            "DELETE FROM title_merge"
+            " WHERE loser_id = :survivor AND survivor_id = :loser"
+        ),
+        params,
+    ).rowcount or 0
+    return dropped
 
 
 def resolve_survivor(session: Session, title_id: int) -> int:
@@ -335,6 +419,9 @@ def merge_titles(session: Session, survivor_id: int, loser_id: int, *,
         ),
         {"survivor": survivor_id, "loser": loser_id, "now": now},
     ).rowcount or 0
+    report["merge_rows_dropped"] = _clear_title_merge_collisions(
+        session, survivor_id, loser_id
+    )
     session.execute(
         text("UPDATE title_merge SET survivor_id = :survivor WHERE survivor_id = :loser"),
         {"survivor": survivor_id, "loser": loser_id},

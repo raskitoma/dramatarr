@@ -8,6 +8,8 @@ read "nothing ran today" before either writes.
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
+import signal
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
@@ -97,6 +99,116 @@ PENDING_TIMEOUT = timedelta(minutes=5)
 #: ever; a zombie child also still answers kill(pid, 0).
 ABANDONED_AFTER = timedelta(hours=6)
 
+#: Hard ceiling on how long any run may stay RUNNING, measured from
+#: `started_at` and applied EVEN WHEN the worker is alive and heartbeating.
+#: Every other rule here asks "is the worker dead?"; a worker that is alive,
+#: renewing its lease and reporting progress while making none passes all of
+#: them and holds its source for ever. The worker's own budget
+#: (settings.max_run_seconds / full_max_run_seconds) is cooperative and should
+#: fire long before this -- this is for the run that has stopped listening.
+#: Must stay above full_max_run_seconds, or it reaps healthy full crawls --
+#: `max_run_duration()` raises it when a configured budget would overtake it.
+MAX_RUN_DURATION = timedelta(hours=12)
+
+
+#: How long a worker gets to wind down after the backstop asks it to stop,
+#: before it is killed outright. The SIGTERM handler in `run_job` only sets a
+#: flag that the job polls between items, so a worker that is truly stuck --
+#: the one case this backstop exists for -- never reads it.
+TERMINATE_GRACE = timedelta(minutes=5)
+
+#: What a run closed by the backstop is recorded as.
+REAPED_REASON = "max runtime exceeded (reaped)"
+
+
+def max_run_duration() -> timedelta:
+    """The backstop actually applied: MAX_RUN_DURATION, or an hour above the
+    longest cooperative budget when an operator has raised that past it.
+    Otherwise a deliberately long full crawl would be reaped while healthy.
+    A budget of 0 is "unlimited" and moves nothing: the backstop is then the
+    only bound there is."""
+    cooperative = max(settings.max_run_seconds or 0, settings.full_max_run_seconds or 0)
+    if cooperative <= 0:
+        return MAX_RUN_DURATION
+    return max(MAX_RUN_DURATION, timedelta(seconds=cooperative, hours=1))
+
+
+def _signal(session: Session, run: SyncRun, sig: int) -> bool:
+    """Signal the worker of a run that has overrun. True if the signal was sent.
+
+    A pid is only a number, and pids are recycled -- most of all across a
+    container restart, where the previous incarnation's worker pids are handed
+    straight to new processes, this one included. So the signal goes out only
+    when the pid still HOLDS THIS SOURCE'S LEASE: a live worker renews it every
+    30 seconds under its own pid, startup clears every lease, and no unrelated
+    process can be holding it. And never to ourselves, whatever the row says.
+
+    False therefore means "there is no worker of ours behind this pid": it is
+    gone, or the number now belongs to somebody else.
+    """
+    pid = run.pid
+    if not pid or pid <= 1 or pid == os.getpid():
+        return False
+    if locks.holder(session, run.source_id) != pid:
+        return False
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _exited(pid: int) -> bool:
+    """Has the worker process actually gone?
+
+    A worker is a child of the process that spawned it, and a killed child
+    stays a zombie -- still answering kill(pid, 0) -- until its parent collects
+    it. `active_children()` does that collecting as a side effect.
+    """
+    mp.active_children()
+    return not locks.pid_alive(pid)
+
+
+def _stop_overrunning(
+    session: Session, run: SyncRun, now: datetime, limit: timedelta
+) -> bool:
+    """Drive a run past the backstop towards exit. True once it may be closed.
+
+    The row is closed and the lease released only when no worker of ours is
+    left behind the pid. Closing it on SIGTERM alone freed the source while a
+    stuck worker carried on, and the next run crawled the same site beside it.
+
+    Asked first, then killed: the first pass sets `cancel_requested` and sends
+    SIGTERM; once TERMINATE_GRACE has also passed, SIGKILL. Each step is its
+    own reaper pass, so a worker is always asked before it is killed, even when
+    the first pass to notice it is already past the grace period.
+    """
+    if _exited(run.pid):
+        return True
+    if not run.cancel_requested:
+        if not _signal(session, run, 0):
+            # Not a worker of ours behind the pid: nothing to ask.
+            return True
+        run.cancel_requested = True
+        # Said now, while the row is still RUNNING: a worker that winds down on
+        # its own closes the run itself, and would otherwise record a bare
+        # CANCELLED that nobody asked for.
+        run.error = REAPED_REASON
+        # Committed BEFORE the signal. The worker reads `run.error` from its
+        # own connection when it finalises; signalled first, a prompt worker
+        # could finish before this transaction landed, see no reason, and
+        # close itself as CANCELLED.
+        session.commit()
+        # False here means it exited in between; the row is closed this pass.
+        return not _signal(session, run, signal.SIGTERM)
+    if _aware(run.started_at) >= now - limit - TERMINATE_GRACE:
+        # Asked, by us or by an operator, and still inside the grace period.
+        # Wait -- unless the pid turns out not to be our worker at all.
+        return not _signal(session, run, 0)
+    if not _signal(session, run, signal.SIGKILL):
+        return True
+    return _exited(run.pid)
+
 
 def reap_stale(session: Session) -> list[int]:
     """Fail runs whose worker died without finishing.
@@ -106,6 +218,7 @@ def reap_stale(session: Session) -> list[int]:
     """
     now = datetime.now(UTC)
     cutoff = now - HEARTBEAT_TIMEOUT
+    limit = max_run_duration()
     reaped: list[int] = []
 
     rows = session.execute(
@@ -129,6 +242,13 @@ def reap_stale(session: Session) -> list[int]:
         elif last is not None and _aware(last) < now - ABANDONED_AFTER:
             # The backstop: too old to be real whatever the pid says.
             reason = "abandoned (no heartbeat for hours)"
+        elif run.started_at is not None and _aware(run.started_at) < now - limit:
+            # After the abandoned check on purpose: a run that old with no
+            # recent heartbeat is a dead worker, and a dead worker's pid is
+            # not ours to signal.
+            if not _stop_overrunning(session, run, now, limit):
+                continue
+            reason = REAPED_REASON
         elif locks.pid_alive(run.pid):
             continue
         elif last is None or _aware(last) < cutoff:
