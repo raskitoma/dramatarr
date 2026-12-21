@@ -1,13 +1,59 @@
 #!/usr/bin/env bash
-# Post-scan verification: clear orphaned rows, then prove streaming works end to end.
+# Post-scan verification: report orphaned rows, then prove streaming works end to end.
 #
-#   ./remote-verify.sh [compose-dir] [local-base] [public-base]
+#   ./remote-verify.sh [--cleanup] [compose-dir] [local-base] [public-base]
+#
+# Read-only by default. The orphan cleanup is always shown as a dry run; it is only APPLIED
+# (rows deleted from the library database) when asked for explicitly:
+#
+#   --cleanup, --confirm-cleanup   apply the cleanup after the dry-run report
+#   -h, --help                     show this text and exit
+#
+# Without the flag, an interactive terminal is asked to type "yes"; anything else, and every
+# non-interactive run (cron, ssh without a tty, a pipe), skips the apply and carries on with
+# the read-only checks. Flags may appear anywhere among the positional arguments.
 
 set -euo pipefail
 
-DIR="${1:-/mnt/apps/docker_data/dramatarr/src}"
-BASE="${2:-http://127.0.0.1:8090}"
-PUBLIC="${3:-https://dramatarr.raskitoma.com}"
+usage() {
+  cat <<'USAGE'
+Usage: remote-verify.sh [--cleanup] [compose-dir] [local-base] [public-base]
+
+Post-scan verification. Read-only unless --cleanup is given.
+
+  compose-dir   directory holding docker-compose.yml  (default /mnt/apps/docker_data/dramatarr/src)
+  local-base    API base reached from the host        (default http://127.0.0.1:8090)
+  public-base   public origin, for the range checks   (default https://dramatarr.raskitoma.com)
+
+  --cleanup, --confirm-cleanup
+                APPLY the orphan cleanup after its dry-run report. This deletes rows.
+                Without it the dry run is printed and the apply is skipped; an interactive
+                terminal is asked to type "yes" first.
+  -h, --help    show this help and exit
+USAGE
+}
+
+APPLY_CLEANUP=0
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cleanup|--confirm-cleanup) APPLY_CLEANUP=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do ARGS+=("$1"); shift; done; break ;;
+    -*) echo "remote-verify.sh: unknown option: $1" >&2; usage >&2; exit 64 ;;
+    *) ARGS+=("$1") ;;
+  esac
+  shift
+done
+if [ "${#ARGS[@]}" -gt 3 ]; then
+  echo "remote-verify.sh: too many arguments" >&2
+  usage >&2
+  exit 64
+fi
+
+DIR="${ARGS[0]:-/mnt/apps/docker_data/dramatarr/src}"
+BASE="${ARGS[1]:-http://127.0.0.1:8090}"
+PUBLIC="${ARGS[2]:-https://dramatarr.raskitoma.com}"
 cd "$DIR"
 
 TOKEN=$(docker compose exec -T api python - <<'PY' | tr -d '\r'
@@ -48,7 +94,7 @@ PY
 }
 trap cleanup_session EXIT
 
-echo "=== CLEANUP (dry run first) ==="
+echo "=== CLEANUP (dry run) ==="
 curl -sS -b "$C" -H 'Content-Type: application/json' -X POST "$BASE/api/library/cleanup" \
   -d '{"dryRun":true}' | python3 -c "
 import sys, json
@@ -56,12 +102,23 @@ d = json.load(sys.stdin)
 print(f\"  would remove: {d['removedEpisodes']} episode(s), {d['removedMediaFiles']} file row(s)\")
 print(f\"  series that would disappear: {d['removedSeries'] or 'none'}\")"
 
-echo "  applying…"
-curl -sS -b "$C" -H 'Content-Type: application/json' -X POST "$BASE/api/library/cleanup" \
-  -d '{"dryRun":false}' | python3 -c "
+# The apply deletes rows, so it never runs on the strength of the script's name alone.
+if [ "$APPLY_CLEANUP" -ne 1 ] && [ -t 0 ] && [ -t 1 ]; then
+  printf '  Apply this cleanup now? Type "yes" to delete those rows: '
+  read -r answer || answer=""
+  if [ "$answer" = "yes" ]; then APPLY_CLEANUP=1; fi
+fi
+
+if [ "$APPLY_CLEANUP" -eq 1 ]; then
+  echo "  applying…"
+  curl -sS -b "$C" -H 'Content-Type: application/json' -X POST "$BASE/api/library/cleanup" \
+    -d '{"dryRun":false}' | python3 -c "
 import sys, json
 d = json.load(sys.stdin)
 print(f\"  removed: {d['removedEpisodes']} episode(s), {d['removedMediaFiles']} file row(s)\")"
+else
+  echo "  cleanup skipped: nothing was removed. Re-run with --cleanup to apply it."
+fi
 
 echo
 echo "=== LIBRARY STATE ==="
