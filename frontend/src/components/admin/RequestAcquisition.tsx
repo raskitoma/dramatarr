@@ -1,15 +1,24 @@
 import { JobErrorButton, ReportErrorButton } from '@/components/Reporter'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'wouter'
 import { api } from '@/api/client'
+import { invalidateRequests } from '@/api/requests'
 import type { Job } from '@/api/types'
 import { Badge } from '@/components/Badge'
 import styles from './Acquisition.module.css'
 import { Button } from '@/components/Button'
 import { Input } from '@/components/Input'
 import { AcquisitionProgress } from './AcquisitionProgress'
+
+/** Download jobs whose completion has already refreshed the wishlist.
+ *
+ * Module-wide rather than a ref: the refresh it triggers can re-render or remount the very row
+ * that asked for it, and a request left `approved` beside a succeeded job (an admin reopened
+ * it) would otherwise invalidate, refetch, remount and invalidate again. Once per job id, ever.
+ */
+const announcedDownloads = new Set<string>()
 
 type Candidate = { title: string; url: string; provider: string; language: string; episodes: number | null; idMatch: boolean }
 export function RequestAcquisition({ id, approved, review, languages, onReview, onLanguages }: { id: string; approved: boolean; review: boolean; languages: string; onReview: (value: boolean) => void; onLanguages: (value: string) => void }) {
@@ -21,6 +30,15 @@ export function RequestAcquisition({ id, approved, review, languages, onReview, 
   const latest = job.data
   const active = latest?.status === 'running' || latest?.status === 'queued'
   const completed = latest?.type === 'download_series' && latest.status === 'succeeded'
+  const completedId = completed ? latest.id : null
+  useEffect(() => {
+    // The worker fulfilled this request — and any duplicate of it — when the import landed.
+    // Nothing else tells the list, so say it here, whether the poll caught the transition or
+    // the job was already done when this row first loaded.
+    if (completedId === null || announcedDownloads.has(completedId)) return
+    announcedDownloads.add(completedId)
+    void invalidateRequests(cache)
+  }, [cache, completedId])
   const currentSearch = latest?.type === 'find_source' && latest.status === 'succeeded' && Array.isArray(latest.payload.candidates) && latest.payload.candidates.length > 0
     ? latest : null
   const saved = useQuery({
