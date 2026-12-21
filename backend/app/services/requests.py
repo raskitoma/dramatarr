@@ -30,7 +30,6 @@ household of six people is a price worth paying for never showing the same card 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import secrets
 import time
@@ -569,15 +568,15 @@ def clear_search_cache() -> None:
 
 
 def _window_key(client: dramadex.DramadexClient, text: str) -> _WindowKey:
-    # The key is hashed rather than kept: two households' settings never share an entry, and
-    # the secret never sits in a dict someone might log.
+    # The key itself is part of the in-memory cache key, so two configurations never share an
+    # entry. It is kept as-is rather than digested: a fast digest of a secret buys nothing
+    # here (the key already lives in memory on the client) and reads as password hashing.
     #
     # The text is the exact (whitespace-collapsed) string sent upstream, case and all. Folding
     # it here would let two queries the catalogue answers differently share an entry: Python's
     # `casefold()` turns "Straße" into "strasse", while the catalogue's lower()/ILIKE keeps
     # them apart.
-    secret = hashlib.sha256(client.api_key.encode()).hexdigest()
-    return (client.base_url, secret, text)
+    return (client.base_url, client.api_key, text)
 
 
 def _cached_window(key: _WindowKey) -> _Window | None:
