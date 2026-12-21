@@ -415,8 +415,10 @@ def list_titles(
         stmt = stmt.where(Title.merged_into_id.is_(None))
 
     # Keyset, not offset: syncs write while clients poll, and offset would skip
-    # or repeat rows mid-scan.
-    if cursor:
+    # or repeat rows mid-scan. Browsing only -- a search cursor is a position in
+    # the ranked list (`encode_search_cursor`), and decoding it as a keyset pair
+    # failed as "invalid cursor", so page two of every search was a 400.
+    if cursor and ranked is None:
         stamp, last_id = decode_cursor(cursor)
         stmt = stmt.where(
             (Title.updated_at > stamp)
@@ -428,9 +430,17 @@ def list_titles(
         # Re-sorting them by updated_at, as keyset pagination does for browsing,
         # silently threw that ranking away: an exact-title query returned the
         # right row somewhere on page one rather than at the top.
+        #
+        # The filters are applied to the WHOLE ranked list (at most `search_ids`'
+        # 200 ids) before slicing, and the cursor indexes that filtered list.
+        # Slicing first and filtering after made a window holding a delisted id
+        # come back short, and a short page reported the end of the results --
+        # "a short page cannot claim to be last".
         offset = _search_offset(cursor)
-        window = ranked[offset : offset + limit + 1]
-        found = {t.id: t for t in session.scalars(stmt.where(Title.id.in_(window)))}
+        allowed = set(session.scalars(stmt.with_only_columns(Title.id)))
+        eligible = [i for i in ranked if i in allowed]
+        window = eligible[offset : offset + limit + 1]
+        found = {t.id: t for t in session.scalars(select(Title).where(Title.id.in_(window)))}
         titles = [found[i] for i in window if i in found]
         next_cursor = None
         if len(titles) > limit:
