@@ -386,6 +386,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "es": "No encontramos ese pedido.",
         "en": "We couldn't find that request.",
     },
+    "REQUEST_SEARCH_EXPIRED": {
+        "es": "Estos resultados ya vencieron. Vuelve a buscar para verlos desde el principio.",
+        "en": "These results have expired. Search again to see them from the top.",
+    },
+    "REPORT_NOT_CLOSED": {
+        "es": "Solo se pueden borrar los reportes cerrados.",
+        "en": "Only closed reports can be deleted.",
+    },
     # Raised inside the poster cache and swallowed there — a card with no picture is an
     # ordinary outcome, not a failure worth reporting. Translated anyway: it is a raised code,
     # and the rule is that every raised code has a sentence, so that a future caller which
