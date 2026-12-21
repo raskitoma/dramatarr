@@ -1,9 +1,13 @@
-"""The FTS5 index behind multilingual search.
+"""The search index behind multilingual search.
 
-The `trigram` tokenizer is the whole point: it treats CJK and Latin identically and gives
-substring matching for free, so "INFAT" and "miqing" both hit without a language-aware
-tokenizer. Its one constraint is that a MATCH needs at least three characters — queries
-below that are served by the LIKE fallback in `service.py`.
+On SQLite the `trigram` FTS5 tokenizer treats CJK and Latin identically and gives substring
+matching for free, so "INFAT" and "miqing" both hit without a language-aware tokenizer. Its
+one constraint is that a MATCH needs at least three characters — queries below that are served
+by the LIKE fallback in `service.py`.
+
+On Postgres a regular table with a generated `tsvector` column and GIN index provides full-word
+and prefix search through ``to_tsquery('simple', ...)``, while an ILIKE fallback on the
+normalized text column covers substring matches (the equivalent of FTS5 trigram).
 """
 
 from __future__ import annotations
@@ -44,12 +48,37 @@ INDEX_GENERATION = 2
 META_TABLE = "search_index_meta"
 _GENERATION_KEY = "generation"
 
-_CREATE_INDEX = sql(
+# --- Dialect detection -----------------------------------------------------------------------
+
+
+def _dialect() -> str:
+    from app.db import get_engine
+
+    return get_engine().dialect.name
+
+
+# --- Dialect-aware table existence -----------------------------------------------------------
+
+
+async def _table_exists(session: AsyncSession, name: str) -> bool:
+    if _dialect() == "postgresql":
+        result = await session.scalar(sql("SELECT to_regclass(:name)"), {"name": name})
+        return result is not None
+    return bool(
+        await session.scalar(
+            sql("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = :name"),
+            {"name": name},
+        )
+    )
+
+
+# --- DDL (dialect-dispatched) ----------------------------------------------------------------
+
+_CREATE_INDEX_SQLITE = sql(
     f"CREATE VIRTUAL TABLE IF NOT EXISTS {INDEX_TABLE} USING fts5("
     "kind, ref_id UNINDEXED, series_id UNINDEXED, text, tokenize='trigram')"
 )
-#: Its own table rather than a row in `settings`: `SettingsService.all()` is the shape of the
-#: admin settings API, and an internal counter has no business appearing there.
+
 _CREATE_META = sql(
     f"CREATE TABLE IF NOT EXISTS {META_TABLE} (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 )
@@ -58,7 +87,6 @@ _WRITE_META = sql(
     f"INSERT INTO {META_TABLE} (key, value) VALUES (:key, :value) "
     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
 )
-_TABLE_EXISTS = sql("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = :name")
 _DELETE_SERIES = sql(f"DELETE FROM {INDEX_TABLE} WHERE series_id = :series_id")
 _DELETE_ALL = sql(f"DELETE FROM {INDEX_TABLE}")
 _INSERT_ROW = sql(
@@ -67,6 +95,29 @@ _INSERT_ROW = sql(
 )
 
 _REBUILD_BATCH = 100
+
+
+# --- Postgres DDL (issued as individual statements) ------------------------------------------
+
+_CREATE_INDEX_PG = sql(
+    f"CREATE TABLE IF NOT EXISTS {INDEX_TABLE} ("
+    "id SERIAL PRIMARY KEY, "
+    "kind TEXT NOT NULL, "
+    "ref_id TEXT NOT NULL, "
+    "series_id TEXT NOT NULL, "
+    "text TEXT NOT NULL, "
+    "tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED"
+    ")"
+)
+_CREATE_INDEX_PG_GIN = sql(
+    f"CREATE INDEX IF NOT EXISTS ix_{INDEX_TABLE}_tsv ON {INDEX_TABLE} USING GIN (tsv)"
+)
+_CREATE_INDEX_PG_SERIES = sql(
+    f"CREATE INDEX IF NOT EXISTS ix_{INDEX_TABLE}_series_id ON {INDEX_TABLE} (series_id)"
+)
+
+
+# --- ensure_index / ensure_generation --------------------------------------------------------
 
 
 async def ensure_index(session: AsyncSession) -> None:
@@ -78,12 +129,17 @@ async def ensure_index(session: AsyncSession) -> None:
     silently harden a half-finished request. When the session is clean (the query path, the
     lifespan hook) the DDL is committed so it does not sit inside an open transaction.
     """
-    index_exists = await session.scalar(_TABLE_EXISTS, {"name": INDEX_TABLE})
-    meta_exists = await session.scalar(_TABLE_EXISTS, {"name": META_TABLE})
+    index_exists = await _table_exists(session, INDEX_TABLE)
+    meta_exists = await _table_exists(session, META_TABLE)
     if index_exists and meta_exists:
         return
     if not index_exists:
-        await session.execute(_CREATE_INDEX)
+        if _dialect() == "postgresql":
+            await session.execute(_CREATE_INDEX_PG)
+            await session.execute(_CREATE_INDEX_PG_GIN)
+            await session.execute(_CREATE_INDEX_PG_SERIES)
+        else:
+            await session.execute(_CREATE_INDEX_SQLITE)
     if not meta_exists:
         await session.execute(_CREATE_META)
     if not (session.new or session.dirty or session.deleted):
@@ -117,6 +173,9 @@ async def ensure_generation(session: AsyncSession) -> bool:
     log.info("Search index is generation %d, code wants %d; rebuilding", current, INDEX_GENERATION)
     await rebuild_index(session)
     return True
+
+
+# --- Title variant materialisation -----------------------------------------------------------
 
 
 def _romanization_sources(
@@ -198,6 +257,9 @@ async def ensure_title_variants(session: AsyncSession, series_id: str) -> int:
     return added
 
 
+# --- Row construction ------------------------------------------------------------------------
+
+
 def _series_rows(series: Series) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -231,6 +293,9 @@ def _series_rows(series: Series) -> list[dict[str, Any]]:
     return rows
 
 
+# --- Index operations (dialect-agnostic public API) ------------------------------------------
+
+
 async def _load_series(session: AsyncSession, series_id: str) -> Series | None:
     # populate_existing is load-bearing: the caller has usually just edited the series (the
     # PATCH route holds it in the identity map) and `ensure_title_variants` has just inserted
@@ -262,6 +327,12 @@ async def reindex_series(session: AsyncSession, series_id: str) -> None:
     rows = _series_rows(series)
     if rows:
         await session.execute(_INSERT_ROW, rows)
+
+
+async def remove_series(session: AsyncSession, series_id: str) -> None:
+    """Remove a series from the search index."""
+    await ensure_index(session)
+    await session.execute(_DELETE_SERIES, {"series_id": series_id})
 
 
 async def rebuild_index(session: AsyncSession) -> None:
@@ -305,5 +376,6 @@ __all__ = [
     "ensure_title_variants",
     "rebuild_index",
     "reindex_series",
+    "remove_series",
     "stored_generation",
 ]

@@ -1,7 +1,9 @@
 """Query path for multilingual search.
 
-FTS5 narrows the library to candidates cheaply; rapidfuzz then decides the order and, more
-importantly, records *which* stored variant won, so the UI can explain the match.
+On SQLite, FTS5 narrows the library to candidates cheaply; on Postgres, tsvector with GIN
+does the same with prefix matching and an ILIKE fallback for substring queries. In both cases,
+rapidfuzz then decides the order and, more importantly, records *which* stored variant won,
+so the UI can explain the match.
 
 Hits are serialized with the same `SeriesSummary`/`EpisodeSummary` models the rest of
 `/api/library` uses, so the search page reuses the browse grid's poster card unchanged.
@@ -11,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import defaultdict
+from typing import Any
 
 from rapidfuzz import fuzz
 from sqlalchemy import or_, select
@@ -117,6 +121,81 @@ async def _prefix_candidates(session: AsyncSession, keys: list[str], cap: int) -
     conditions = [SeriesTitle.normalized.startswith(key, autoescape=True) for key in keys]
     stmt = select(SeriesTitle.series_id).where(or_(*conditions)).distinct().limit(cap)
     return list((await session.execute(stmt)).scalars())
+
+
+# --- Postgres tsvector + ILIKE candidate path ------------------------------------------------
+
+_PG_TSQUERY_UNSAFE = re.compile(r"[&|!<>():*\\]")
+
+
+def _sanitize_tsquery_term(term: str) -> str:
+    """Strip characters that have special meaning in a tsquery literal."""
+    return _PG_TSQUERY_UNSAFE.sub("", term).strip()
+
+
+async def _pg_fts_candidates(
+    session: AsyncSession, keys: list[str], cap: int, *, broad: bool = False
+) -> list[tuple[str, str, str]]:
+    """Postgres search: combine tsvector prefix matching and ILIKE substring hits."""
+    terms: list[str] = []
+    for key in keys:
+        for word in key.split():
+            cleaned = _sanitize_tsquery_term(word)
+            if len(cleaned) >= MIN_TRIGRAM_LEN:
+                terms.append(cleaned)
+
+    results: list[tuple[str, str, str]] = []
+    seen_rows: set[tuple[str, str, str]] = set()
+
+    # tsvector prefix search (only when individual tokens are long enough for tsquery)
+    if terms:
+        seen: set[str] = set()
+        unique_terms: list[str] = []
+        for t in terms:
+            if t not in seen:
+                seen.add(t)
+                unique_terms.append(t)
+
+        tsquery_expr = " | ".join(f"{t}:*" for t in unique_terms)
+        result = await session.execute(
+            sql(
+                f"SELECT kind, ref_id, series_id FROM {INDEX_TABLE} "
+                f"WHERE tsv @@ to_tsquery('simple', :expr) "
+                f"ORDER BY ts_rank(tsv, to_tsquery('simple', :expr)) DESC LIMIT :cap"
+            ),
+            {"expr": tsquery_expr, "cap": cap},
+        )
+        for r in result.all():
+            row = (r[0], r[1], r[2])
+            if row not in seen_rows:
+                seen_rows.add(row)
+                results.append(row)
+
+    # ILIKE substring search (runs even when no individual token qualifies for
+    # tsquery, so phrases of short words like "go on" still match)
+    params: dict[str, Any] = {"cap": cap}
+    ilike_parts: list[str] = []
+    for i, key in enumerate(keys):
+        if len(key) >= MIN_TRIGRAM_LEN:
+            pname = f"key{i}"
+            ilike_parts.append(f"text ILIKE :{pname}")
+            params[pname] = f"%{key}%"
+
+    if ilike_parts:
+        result = await session.execute(
+            sql(
+                f"SELECT kind, ref_id, series_id FROM {INDEX_TABLE} "
+                f"WHERE {' OR '.join(ilike_parts)} LIMIT :cap"
+            ),
+            params,
+        )
+        for r in result.all():
+            row = (r[0], r[1], r[2])
+            if row not in seen_rows:
+                seen_rows.add(row)
+                results.append(row)
+
+    return results
 
 
 def _score(query: str, candidate: str) -> float:
@@ -296,12 +375,20 @@ async def search_library(
     overview_hits: set[str] = set()
     cast_hits: set[str] = set()
 
+    from app.services.search.index import _dialect
+
+    is_pg = _dialect() == "postgresql"
+
     rows: list[tuple[str, str, str]] = []
     if len(normalized) >= MIN_TRIGRAM_LEN:
-        rows = await _fts_candidates(session, keys, cap)
-        if not rows and len(_long_terms(normalized)) > 1:
-            # Nothing shares a field with every word; loosen to any-word before giving up.
-            rows = await _fts_candidates(session, keys, cap, broad=True)
+        if is_pg:
+            rows = await _pg_fts_candidates(session, keys, cap)
+            if not rows and len(_long_terms(normalized)) > 1:
+                rows = await _pg_fts_candidates(session, keys, cap, broad=True)
+        else:
+            rows = await _fts_candidates(session, keys, cap)
+            if not rows and len(_long_terms(normalized)) > 1:
+                rows = await _fts_candidates(session, keys, cap, broad=True)
 
     for kind, ref_id, series_id in rows:
         series_ids.add(series_id)
