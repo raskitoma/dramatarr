@@ -25,7 +25,7 @@ async def latest_job(session: AsyncSession, request_id: str) -> Job | None:
     )
 
 
-def _request_searches(request_id: str) -> Select[Job]:
+def _request_searches(request_id: str) -> Select[tuple[Job]]:
     return select(Job).where(
         Job.type == JobType.FIND_SOURCE,
         Job.payload["requestId"].as_string() == request_id,
