@@ -170,13 +170,48 @@ export const requestKeys = {
  * Deliberately broad, and cheap: these are four small queries in a household of six people.
  * Being precise here would buy nothing and would eventually leave one of the four stale — the
  * admin's count badge is the one that would go unnoticed longest.
+ *
+ * Exported because the table is also written by the queue worker: a finished `download_series`
+ * job fulfils the request it came from and every open duplicate of it, so the screens watching
+ * that job call this too instead of repeating the key strings.
+ *
+ * A query on its first load needs a second pass. query-core cancels an in-flight fetch only
+ * when the query already holds data; with none, an invalidation is handed the promise that is
+ * already running, and its answer may predate the write being announced. So those queries are
+ * invalidated once more after that fetch settles. Queries that hold data are untouched by
+ * this: their in-flight fetch is cancelled and restarted as before.
+ *
+ * That covers the dashboard's stats too: its tile reads the pending count out of
+ * `/admin/stats`, which lives under the admin key space rather than this one.
  */
-async function invalidateRequests(client: QueryClient): Promise<void> {
-  await client.invalidateQueries({ queryKey: requestKeys.all })
-  // The dashboard tile reads the pending count out of `/admin/stats`, which lives under the
-  // admin key space rather than this one.
-  await client.invalidateQueries({ queryKey: ['admin', 'stats'] })
+export async function invalidateRequests(client: QueryClient): Promise<void> {
+  const cache = client.getQueryCache()
+  const firstLoads = INVALIDATED_KEYS.flatMap((queryKey) =>
+    cache.findAll({ queryKey, fetchStatus: 'fetching' }),
+  ).filter((query) => query.state.data === undefined && !awaitingFollowUp.has(query))
+  for (const query of firstLoads) awaitingFollowUp.add(query)
+
+  await Promise.all(INVALIDATED_KEYS.map((queryKey) => client.invalidateQueries({ queryKey })))
+    .finally(() => {
+      for (const query of firstLoads) awaitingFollowUp.delete(query)
+    })
+    .then(() => {
+      // Only where the first load actually delivered something stale. One that failed or is
+      // paused has nothing wrong on screen, and by now holds data or is idle, so this pass
+      // cannot find itself waiting on a first load again.
+      const stale = firstLoads.filter((query) => query.state.data !== undefined)
+      if (stale.length === 0) return
+      return client.invalidateQueries({ predicate: (query) => stale.includes(query) })
+    })
 }
+
+/** The request queries, and the admin stats that count them (`adminKeys.stats()`, spelled out
+ *  because `@/api/admin` is not imported here). */
+const INVALIDATED_KEYS: readonly (readonly string[])[] = [requestKeys.all, ['admin', 'stats']]
+
+/** First loads that already have a follow-up queued: a second event landing during the same
+ *  fetch is covered by it, and must not add a refetch of its own. */
+const awaitingFollowUp = new WeakSet<object>()
 
 // --- Member --------------------------------------------------------------------------------
 
@@ -299,28 +334,6 @@ export function usePatchRequest() {
     mutationFn: ({ id, patch }: { id: string; patch: RequestPatch }) =>
       api.patch<AdminSeriesRequest>(`/admin/requests/${encodeURIComponent(id)}`, patch),
     onSuccess: () => invalidateRequests(client),
-  })
-}
-
-export interface RequestFolder {
-  /** Library-relative, which is what you navigate to on the share. */
-  path: string
-  /** False when the directory was already there — not an error. */
-  created: boolean
-}
-
-/**
- * Create the destination directory for a request, named the way the scanner reads it.
- *
- * The only wishlist call that touches the library mount, and all it does is `mkdir`. Its value
- * is the *name*: a folder called `Fruit Dimension Orange Light Redemption (2025)` scans into a
- * series with that title and that year, so there is nothing to fix in the editor afterwards
- * and nothing for the renamer to correct. A folder typed by hand almost never does that.
- */
-export function usePrepareFolder() {
-  return useMutation({
-    mutationFn: (id: string) =>
-      api.post<RequestFolder>(`/admin/requests/${encodeURIComponent(id)}/folder`),
   })
 }
 

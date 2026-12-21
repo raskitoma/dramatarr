@@ -15,11 +15,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.errors import AppError
-from app.models import LogLevel, Series
+from app.models import (
+    Job,
+    JobStatus,
+    JobType,
+    LogLevel,
+    RequestStatus,
+    Series,
+    SeriesRequest,
+)
 from app.workers.queue import JobCanceled, JobContext
 
 PROVIDERS = {
@@ -51,6 +60,136 @@ def validate_source(url: str) -> str:
     ):
         raise AppError("URL_NOT_ALLOWED", "Use an HTTPS dramafren.org watch URL", 400)
     return url.strip()
+
+
+# What the download engine says when it does not know. Keep in step with the `|| 'und'`
+# fallbacks in `downloader/src/discovery.js`.
+UNKNOWN_LANGUAGES = frozenset({"und"})
+
+
+def _language_tag(value: object) -> str | None:
+    """A language tag, lowercased with `-` separators: `PT_br` is `pt-br`, `ES` is `es`.
+
+    The primary subtag must look like one, or the value names nothing. Subtags after it are
+    kept only if all of them are well formed; otherwise the bare language is what was said.
+
+    `und` (ISO 639 "undetermined", in any case, with or without subtags) names nothing. It is
+    the placeholder `downloader/src/discovery.js` writes when neither the link nor the page
+    states a language, and the only such marker it emits; it must read as unknown, not as a
+    language that then disagrees with every real one.
+    """
+    if not isinstance(value, str):
+        return None
+    tag = value.strip().lower().replace("_", "-")
+    primary, _, rest = tag.partition("-")
+    if not re.fullmatch(r"[a-z]{2,3}", primary) or primary in UNKNOWN_LANGUAGES:
+        return None
+    if rest and re.fullmatch(r"[a-z0-9]{1,8}(-[a-z0-9]{1,8})*", rest):
+        return tag
+    return primary
+
+
+def _answers_language(wanted: str, downloaded: str | None) -> bool:
+    """Whether a download in `downloaded` is the edition somebody who named `wanted` asked for.
+
+    Different languages never agree, and an unknown download answers nobody who named one. A
+    bare language on either side agrees with any region of it (`pt` and `pt-br`). Two tags
+    that both name a region or variant must be the same tag: `es-es` is not `es-419`.
+    """
+    if downloaded is None:
+        return False
+    if wanted.partition("-")[0] != downloaded.partition("-")[0]:
+        return False
+    if "-" in wanted and "-" in downloaded:
+        return wanted == downloaded
+    return True
+
+
+def explicit_language(url: str | None) -> str | None:
+    """The language edition a watch URL names outright, as a normalized tag (`es`, `pt-br`).
+
+    Only a `lang` or `language` query parameter counts (`lang` first). A URL that says nothing
+    returns None: the absence of a language is not a claim about one, and nothing is guessed
+    from the host, the path or the title.
+    """
+    if not url:
+        return None
+    try:
+        query = parse_qs(urlsplit(url.strip()).query)
+    except ValueError:
+        return None
+    named = {key.lower(): values for key, values in query.items()}
+    for key in ("lang", "language"):
+        for value in named.get(key, []):
+            found = _language_tag(value)
+            if found:
+                return found
+    return None
+
+
+# Platform hosts that do not carry the provider's own name. Keep in step with `sourceProvider`
+# in `downloader/src/discovery.js`.
+PROVIDER_HOST_ALIASES = {"mydramawave.com": "dramawave"}
+
+# The id-only watch pages the catalogue emits (`WATCH_URL_TEMPLATE` and NetShort's
+# `watch_url_for` in `catalogue/app/sources/`), on the platform's own host. The whole final
+# segment must be the provider's id in the provider's own id shape. GoodShort is absent on
+# purpose: its page is `/drama/{slug}-{id}`, and a slug is never read.
+PROVIDER_WATCH_PATHS = {
+    "reelshort": re.compile(r"/movie/([0-9a-f]{24})/?", re.I),
+    "dramabox": re.compile(r"/drama/(\d{6,25})/?"),
+    "netshort": re.compile(r"(?:/[a-z]{2})?/full-episodes/(\d{15,25})/?"),
+}
+
+
+def provider_edition(url: str | None) -> tuple[str, str] | None:
+    """The provider and the provider's own id a URL names, or None when either is unstated.
+
+    The provider comes from the host alone, by the same mapping as `sourceProvider` in
+    `downloader/src/discovery.js`: `<provider>.dramafren.org`, the platform's own
+    `<provider>.com` or any subdomain of it, and the aliases in `PROVIDER_HOST_ALIASES`
+    (`mydramawave.com` is DramaWave). The id is read from an explicit `id`, `bookId` or
+    `book_id` query parameter, else from the catalogue's canonical id-only watch path on the
+    platform's own host (`PROVIDER_WATCH_PATHS`: `reelshort.com/movie/{id}`,
+    `dramabox.com/drama/{id}`, `netshort.com[/{locale}]/full-episodes/{id}`). No other path is
+    used: platform pages often end in a slug that merely contains the id, and a guess there
+    would report a conflict between two links to the same show.
+    """
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+    provider = next(
+        (
+            name
+            for alias, name in PROVIDER_HOST_ALIASES.items()
+            if host == alias or host.endswith(f".{alias}")
+        ),
+        None,
+    ) or next(
+        (
+            p
+            for p in PROVIDERS
+            if host in {f"{p}.dramafren.org", f"{p}.com"} or host.endswith(f".{p}.com")
+        ),
+        None,
+    )
+    if provider is None:
+        return None
+    params = parse_qs(parsed.query)
+    for key in ("id", "bookId", "book_id"):
+        value = next((v.strip() for v in params.get(key, []) if v.strip()), None)
+        if value:
+            return provider, value
+    watch_path = PROVIDER_WATCH_PATHS.get(provider)
+    if watch_path and (host == f"{provider}.com" or host.endswith(f".{provider}.com")):
+        found = watch_path.fullmatch(parsed.path)
+        if found:
+            return provider, found.group(1).lower()
+    return None
 
 
 def _digest(path: Path) -> str:
@@ -161,6 +300,224 @@ async def engine_events(
                 yield event
 
 
+async def fulfil_matching_requests(
+    session: AsyncSession,
+    *,
+    series_id: str,
+    url: str,
+    origin: SeriesRequest | None,
+    resolved_by: str | None,
+    language: str | None = None,
+) -> list[str]:
+    """Close every other open request the import just answered. Returns the ids that moved.
+
+    A download is started for one request, but several members can have asked for the same
+    title, each with a row of their own. Those rows share the originating request's
+    `dedupe_key`, and until this ran they stayed open after the files had landed.
+
+    Identity is exact, never similarity. Two things qualify a row:
+
+    * the same `dedupe_key` as the request the job was started for, or
+    * a `source_url` equal to the URL that was downloaded — the only tie a manual download,
+      which has no originating request, can offer. That URL names one provider edition in one
+      language, so equality cannot cross a translated title.
+
+    A shared `dedupe_key` does not cross an explicit language edition. When a duplicate's own
+    `source_url` names a language, the download must be known to be in that language (from its
+    URL, else `language` from the job payload) for the row to close: somebody asked for the
+    Portuguese edition, and neither the Spanish one nor one of unknown language answers them.
+    Tags are normalized (`es_419` is `es-419`). A bare language agrees with any region of it, so
+    `pt-BR` and `pt` agree; two tags that both name a region or variant must be equal, so a
+    request for `es-ES` is not closed by an `es-419` download. A duplicate that names no
+    language is decided by the key alone.
+
+    A `title:` key is only a normalized name and year, so two different shows can share one.
+    When the originating request and a duplicate both carry a `source_url` and those differ,
+    the title key is not trusted and the row stays open. If either has no URL, or they are
+    equal, the key decides. Keys built on an external id are not subject to this.
+
+    No key, title or external id, crosses two provider ids. When the duplicate's `source_url`
+    and the downloaded URL both name a provider and its id (`provider_edition`) and those
+    differ, the row stays open, whether or not the originating request carries a URL of its
+    own: the row asked for one provider edition and another was imported. If either side does
+    not name one, the rules above decide, so a duplicate with no URL closes on the key alone.
+
+    A duplicate an admin already confirmed a download for keeps that edition. Its queued or
+    running `download_series` job says what was chosen. Every language stated for the row is a
+    constraint of its own: the one its `source_url` names, the one the job's URL names, and the
+    job's payload `language`. The import must answer each of them under the same language
+    rule, so a generic `es` on the link does not let an `es-ES` import close a row whose
+    confirmed download is `es-419`. This holds when the job's URL is exactly the imported URL
+    too: equal URLs do not override a payload `language` the import cannot answer, including
+    when the import's own language is unknown.
+
+    That job's URL must also be the imported edition. Unless it equals the imported URL, both
+    must name the same provider and id (`provider_edition`); another provider, another id, or
+    an id that cannot be read on either side (two watch paths on one host) leaves the row open
+    for its own download to answer.
+
+    A duplicate with no confirmed download may still carry the languages an admin chose when
+    approving it: the `languages` list on its newest queued, running or succeeded
+    `find_source` job. When the import's language is known and answers none of them (same
+    language rule), the row stays open for its own search. An unknown import language, or a
+    missing or empty list, changes nothing.
+
+    The key rules above (not these confirmed-download rules) do not apply to a row whose
+    `source_url` is exactly the downloaded URL: that is the same edition by the link itself.
+
+    The shared key is only trusted while the import is the edition the originating request
+    asked for. In review an admin can confirm a different show than the one the request
+    linked. When the originating request's `source_url` and the imported URL both name a
+    provider and its id (`provider_edition`) and those differ, no row closes on the key:
+    only rows whose own `source_url` is exactly the imported URL do, still subject to the
+    confirmed-download and language rules. If either side names no edition, the key stands.
+
+    A catalogue id is deliberately not used: a request does not store one as a column, and the
+    title tier of `dedupe_key` is a normalized name that says nothing about which series a
+    manual download produced.
+
+    Only `pending` and `approved` rows move. The status is repeated in each UPDATE's WHERE, so
+    a row an admin declined or fulfilled while the import was running keeps their answer, and
+    only a row that really transitioned here is announced — the same rule as the admin route.
+    The mails go out after the batch commits, one await at a time, so each row is read again
+    first: one an admin reopened or declined in that gap is no longer this fulfilment's news.
+    """
+    from app.services import requests as requests_service
+    from app.services.request_acquisition import clear_cached_searches
+    from app.utils.time import as_aware, utcnow
+
+    open_states = [RequestStatus.PENDING, RequestStatus.APPROVED]
+    downloaded_edition = provider_edition(url)
+    same = [SeriesRequest.source_url == url]
+    query = select(SeriesRequest.id, SeriesRequest.source_url, SeriesRequest.dedupe_key).where(
+        SeriesRequest.status.in_(open_states)
+    )
+    origin_key: str | None = None
+    origin_url: str | None = None
+    if origin is not None:
+        origin_key, origin_url = origin.dedupe_key, origin.source_url
+        origin_edition = provider_edition(origin_url)
+        if origin_edition and downloaded_edition and origin_edition != downloaded_edition:
+            # Another show than the one this request linked was imported: its key says
+            # nothing about who else the import answers. Only the exact link still does.
+            origin_key = None
+        else:
+            same.append(SeriesRequest.dedupe_key == origin_key)
+        query = query.where(SeriesRequest.id != origin.id)
+    candidates = (
+        await session.execute(
+            query.where(or_(*same)).order_by(SeriesRequest.created_at, SeriesRequest.id)
+        )
+    ).all()
+    downloaded = explicit_language(url) or _language_tag(language)
+    # The edition an admin already confirmed for a duplicate: its newest pending download.
+    confirmed: dict[str, Job] = {}
+    wanted_ids = {row[0] for row in candidates}
+    if wanted_ids:
+        pending = await session.scalars(
+            select(Job)
+            .where(
+                Job.type == JobType.DOWNLOAD_SERIES,
+                Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
+            )
+            .order_by(Job.created_at.desc(), Job.id.desc())
+        )
+        for job in pending:
+            owner = (job.payload or {}).get("requestId")
+            if isinstance(owner, str) and owner in wanted_ids:
+                confirmed.setdefault(owner, job)
+    # The languages chosen at approval for a duplicate nobody confirmed a download for yet.
+    searched: dict[str, list[str]] = {}
+    if downloaded and wanted_ids - confirmed.keys():
+        searches = await session.scalars(
+            select(Job)
+            .where(
+                Job.type == JobType.FIND_SOURCE,
+                Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.SUCCEEDED]),
+            )
+            .order_by(Job.created_at.desc(), Job.id.desc())
+        )
+        for job in searches:
+            owner = (job.payload or {}).get("requestId")
+            if isinstance(owner, str) and owner in wanted_ids and owner not in searched:
+                listed = (job.payload or {}).get("languages")
+                searched[owner] = [
+                    tag
+                    for tag in map(_language_tag, listed if isinstance(listed, list) else [])
+                    if tag
+                ]
+    # One stamp for the batch: it is what identifies this fulfilment when announcing below.
+    stamp = utcnow()
+    moved: list[str] = []
+    for request_id, wanted_url, wanted_key in candidates:
+        job_payload = confirmed[request_id].payload or {} if request_id in confirmed else {}
+        raw_job_url = job_payload.get("url")
+        job_url = raw_job_url.strip() if isinstance(raw_job_url, str) else None
+        if job_url and job_url != url:
+            job_edition = provider_edition(job_url)
+            if job_edition is None or job_edition != downloaded_edition:
+                # Its own download is for another edition, or for one that cannot be shown to
+                # be this one (two watch paths on one host, no id): that download answers it.
+                continue
+        # Every stated language is checked whether or not the URLs are equal. A language a URL
+        # names agrees with itself, so equal URLs only matter for the job's payload language.
+        stated = (
+            explicit_language(wanted_url),
+            explicit_language(job_url),
+            _language_tag(job_payload.get("language")),
+        )
+        if any(w and not _answers_language(w, downloaded) for w in stated):
+            # Also the case when the download's own language could not be established.
+            continue
+        approved = searched.get(request_id) if request_id not in confirmed else None
+        if approved and not any(_answers_language(w, downloaded) for w in approved):
+            # Approved for other languages only; its own search is what answers it.
+            continue
+        if wanted_url != url:
+            # Matched by the shared key, not by the link itself.
+            wanted_edition = provider_edition(wanted_url)
+            if wanted_edition and downloaded_edition and wanted_edition != downloaded_edition:
+                # Whatever the key is built on, this row asked for another provider edition.
+                continue
+            if (
+                origin_key is not None
+                and wanted_key == origin_key
+                and origin_key.startswith("title:")
+                and origin_url
+                and wanted_url
+                and origin_url != wanted_url
+            ):
+                continue
+        changed = await session.scalar(
+            update(SeriesRequest)
+            .where(SeriesRequest.id == request_id, SeriesRequest.status.in_(open_states))
+            .values(
+                series_id=series_id,
+                status=RequestStatus.FULFILLED,
+                resolved_at=stamp,
+                resolved_by_user_id=resolved_by,
+                seen_at=None,
+            )
+            .returning(SeriesRequest.id)
+        )
+        if changed:
+            moved.append(request_id)
+            # A search cached for a row that is now answered must not come back on a reopen.
+            await clear_cached_searches(session, request_id)
+    await session.commit()
+    for request_id in moved:
+        row = await session.get(SeriesRequest, request_id, populate_existing=True)
+        if (
+            row is not None
+            and row.status == RequestStatus.FULFILLED
+            and row.series_id == series_id
+            and as_aware(row.resolved_at) == stamp
+        ):
+            # Looked up at call time so the announcement stays a single seam.
+            await requests_service._announce_ready(session, row)
+    return moved
+
+
 async def handle_download_series(ctx: JobContext) -> None:
     settings = get_settings()
     if not settings.downloader_key:
@@ -169,6 +526,15 @@ async def handle_download_series(ctx: JobContext) -> None:
     url = validate_source(str(payload.get("url") or ""))
     # Never trust a client-supplied filesystem path or the engine's absolute folder path.
     job_id = ctx.job.id
+    if payload.get("requestId"):
+        # A duplicate of this request may have been fulfilled by somebody else's download while
+        # this job sat in the queue. Stop before the transfer, not after it: the same check
+        # further down only runs once every episode is already in staging.
+        waiting = await ctx.session.get(SeriesRequest, payload["requestId"], populate_existing=True)
+        still_wanted = waiting is not None and waiting.status == RequestStatus.APPROVED
+        await ctx.session.commit()
+        if not still_wanted:
+            raise JobCanceled
     await ctx.progress(1, "Extracting episodes")
     done: dict[str, Any] | None = None
     async for event in engine_events(ctx, "acquire", {"url": url, "jobId": job_id}):
@@ -208,8 +574,6 @@ async def handle_download_series(ctx: JobContext) -> None:
         raise JobCanceled
     request = None
     if payload.get("requestId"):
-        from app.models import RequestStatus, SeriesRequest
-
         request = await ctx.session.get(SeriesRequest, payload["requestId"], populate_existing=True)
         if request is None or request.status != RequestStatus.APPROVED:
             raise JobCanceled
@@ -282,8 +646,6 @@ async def handle_download_series(ctx: JobContext) -> None:
         await clear_cached_searches(ctx.session, payload["requestId"])
         request = await ctx.session.get(SeriesRequest, payload["requestId"], populate_existing=True)
         if request is not None and request.status == RequestStatus.APPROVED:
-            from sqlalchemy import update
-
             changed = await ctx.session.scalar(
                 update(SeriesRequest)
                 .where(
@@ -303,6 +665,14 @@ async def handle_download_series(ctx: JobContext) -> None:
             if changed:
                 await ctx.session.refresh(request)
                 await _announce_ready(ctx.session, request)
+    await fulfil_matching_requests(
+        ctx.session,
+        series_id=series.id,
+        url=url,
+        origin=request,
+        resolved_by=ctx.job.created_by_id,
+        language=payload.get("language"),
+    )
     ctx.job.series_id = series.id
     ctx.job.payload = {
         **ctx.job.payload,

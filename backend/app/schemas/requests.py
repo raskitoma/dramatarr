@@ -194,15 +194,6 @@ class RequestPatchIn(APIModel):
     series_id: str | None = Field(default=None, max_length=32)
 
 
-class RequestFolderOut(APIModel):
-    """Where to put the files, and whether this call is what created it."""
-
-    #: Library-relative, which is what the admin needs to navigate to on the share.
-    path: str
-    #: False when the directory was already there. Not an error — see the route.
-    created: bool = False
-
-
 class RequestCounts(APIModel):
     """How many requests sit in each status — the admin nav badge and the page's filter tabs."""
 
@@ -218,7 +209,6 @@ __all__ = [
     "RequestCandidate",
     "RequestCounts",
     "RequestCreateIn",
-    "RequestFolderOut",
     "RequestIdsIn",
     "RequestPatchIn",
     "RequestRequester",

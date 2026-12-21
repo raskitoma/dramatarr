@@ -68,3 +68,75 @@ it('keeps the saved results visible after a failed download and retries the exis
   await waitFor(() => expect(post).toHaveBeenCalledWith(`/admin/jobs/${download.id}/retry`))
   expect(post).toHaveBeenCalledTimes(1)
 })
+
+// --- The wishlist hears about a finished download ------------------------------------------------
+//
+// The worker fulfils the request (and every open duplicate of it) when the import lands. The
+// list on screen is a different query, so the panel that watches the job has to say so.
+
+const { useAdminRequests } = await import('@/api/requests')
+function ListProbe() {
+  const listing = useAdminRequests({ status: 'approved' })
+  return <p data-testid="listed">{listing.data?.total ?? '…'}</p>
+}
+function mountWithList() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  return render(<QueryClientProvider client={client}><ListProbe /><RequestAcquisition id="r1" approved review languages="es,en" onReview={vi.fn()} onLanguages={vi.fn()} /></QueryClientProvider>)
+}
+const listCalls = () => get.mock.calls.filter(([path]) => path === '/admin/requests').length
+const jobCalls = () => get.mock.calls.filter(([path]) => path === '/admin/integration/requests/r1').length
+function serve(current: () => unknown) {
+  get.mockImplementation((path: string) => {
+    if (path === '/admin/requests') return Promise.resolve({ items: [], total: 1, page: 1, pageSize: 25 })
+    if (path === '/admin/stats') return Promise.resolve({})
+    return Promise.resolve(path.endsWith('/results') ? null : current())
+  })
+}
+
+it('refreshes the requests list once when a polled download reaches succeeded', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  try {
+    const running = { id: 'e'.repeat(32), type: 'download_series', status: 'running', progressPercent: 40, payload: { url, acquisition: { stage: 'downloading' } } }
+    let current: unknown = running
+    serve(() => current)
+    mountWithList()
+    await waitFor(() => expect(screen.getByTestId('listed').textContent).toBe('1'))
+    await waitFor(() => expect(jobCalls()).toBe(1))
+    // Still running on the next poll: nothing about the wishlist changed, so nothing refetches.
+    await vi.advanceTimersByTimeAsync(3000)
+    await waitFor(() => expect(jobCalls()).toBe(2))
+    expect(listCalls()).toBe(1)
+
+    current = { ...running, status: 'succeeded', progressPercent: 100 }
+    await vi.advanceTimersByTimeAsync(3000)
+    await waitFor(() => expect(listCalls()).toBe(2))
+
+    // The row is still mounted as approved here, the worst case: the job keeps answering
+    // "succeeded" on every poll. That must not turn into a refetch per poll.
+    await vi.advanceTimersByTimeAsync(9000)
+    await waitFor(() => expect(jobCalls()).toBeGreaterThanOrEqual(5))
+    expect(listCalls()).toBe(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('refreshes the requests list once when the download had already succeeded on first load', async () => {
+  serve(() => ({ id: 'f'.repeat(32), type: 'download_series', status: 'succeeded', payload: { url, acquisition: { stage: 'complete' } } }))
+  const first = mountWithList()
+  await waitFor(() => expect(listCalls()).toBe(2))
+  // Remounting the same row (the refresh it caused can do exactly that) announces nothing new.
+  first.unmount()
+  mountWithList()
+  await waitFor(() => expect(jobCalls()).toBe(2))
+  await waitFor(() => expect(screen.getByTestId('listed').textContent).toBe('1'))
+  expect(listCalls()).toBe(3)
+})
+
+it('leaves the requests list alone when a search, not a download, succeeds', async () => {
+  serve(() => job)
+  mountWithList()
+  await screen.findByText('O Rei Dragão')
+  await waitFor(() => expect(screen.getByTestId('listed').textContent).toBe('1'))
+  expect(listCalls()).toBe(1)
+})

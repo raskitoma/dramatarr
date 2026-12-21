@@ -57,8 +57,6 @@ from app.schemas.requests import (
 from app.services import dramadex
 from app.services.images import avatar_url, is_request_poster
 from app.services.mail import send_mail
-from app.services.renamer import sanitize_filename
-from app.services.scanner.scan import safe_media_path
 from app.services.search.normalize import normalize
 from app.utils.time import utcnow
 
@@ -744,51 +742,6 @@ async def delete_own(session: AsyncSession, user: User, request_id: str) -> None
     await session.commit()
 
 
-# --- Preparing the landing place ---------------------------------------------------------------
-#
-# The one place the wishlist touches the library mount, and it creates an empty directory —
-# nothing more. It exists to remove a step the admin was doing by hand and getting wrong: a
-# folder named however it happened to be typed produces a series the scanner reads under that
-# name, which then has to be corrected in the editor and renamed on disk afterwards.
-#
-# Named canonically up front, the folder parses straight back into the title and year it was
-# built from, so the scan that picks the files up already knows what they are. The round trip
-# through `parse_series_folder` is asserted in the tests, because a name that does not survive
-# it would defeat the entire point while looking perfectly reasonable in a listing.
-
-
-def folder_name_for(title: str, year: int | None) -> str:
-    """`Fruit Dimension: Orange Light Redemption` + 2025 → `Fruit Dimension Orange Light
-    Redemption (2025)`.
-
-    The same sanitizer the renamer uses, so a title cannot introduce a path separator, and the
-    `(year)` suffix the scanner's folder parser reads. Without a year the name is the title
-    alone, which parses back with `year=None` — correct rather than invented.
-    """
-    safe = sanitize_filename(title) or "Untitled"
-    return f"{safe} ({year})" if year else safe
-
-
-async def prepare_folder(session: AsyncSession, request_id: str) -> tuple[str, bool]:
-    """Create the destination directory for a request. Returns `(relative path, created)`.
-
-    Idempotent: an existing directory is reported rather than treated as an error, because the
-    admin pressing this twice means "make sure it is there", not "make a second one".
-
-    Only ever `mkdir`. It does not write, move or delete a file, and the path is resolved
-    through the same traversal guard the streaming routes use — a crafted title cannot address
-    anything outside `LIBRARY_ROOT`.
-    """
-    row = await get_or_404(session, request_id)
-    name = folder_name_for(row.title, row.year)
-
-    target = safe_media_path(name)
-    existed = await asyncio.to_thread(target.exists)
-    if not existed:
-        await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
-    return name, not existed
-
-
 # --- Answering ---------------------------------------------------------------------------------
 
 
@@ -1002,11 +955,9 @@ __all__ = [
     "dedupe_key",
     "delete_any",
     "delete_own",
-    "folder_name_for",
     "get_or_404",
     "list_all",
     "list_for_user",
-    "prepare_folder",
     "request_out",
     "safe_poster_url",
     "search",

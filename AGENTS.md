@@ -160,9 +160,11 @@ in the client — do not reason about current safety from it.
   needs is pinned **inside** version control for the same reason — leave the project `name` in
   `docker-compose.yml` alone, or Compose infers it from the directory and builds a second parallel
   stack against the same database and library mount.
-- **`scripts/remote-verify.sh:51-64` applies a destructive library cleanup with no prompt**, in a
-  script named "verify". Its first cleanup call is a dry run that prints what would go, which
-  reads like the whole step; three lines later it does it for real.
+- **`scripts/remote-verify.sh` is read-only unless told otherwise.** It always prints the orphan
+  cleanup as a dry run; the destructive apply (`dryRun:false`) runs only with `--cleanup` /
+  `--confirm-cleanup`, or after typing `yes` at an interactive terminal. Non-interactive runs
+  without the flag skip it and say so. It used to apply unconditionally, in a script named
+  "verify" — do not restore that. `scripts/tests/test-remote-verify-guard.sh` pins the default.
 - The app's Spanish is **neutral Latin American**, not the owner's own Rioplatense voseo, even
   though they write voseo themselves. `scripts/check_neutral_spanish.py` is the reference and CI
   runs it. English technical terms they mix in are deliberate.
