@@ -3,7 +3,7 @@ FROM python:3.12-slim
 # ffmpeg/ffprobe are load-bearing, not optional: ffprobe drives the scanner's media analysis
 # and ffmpeg converts subtitles to WebVTT and builds scrubbing thumbnails.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl \
+    && apt-get install -y --no-install-recommends ffmpeg curl postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
@@ -18,6 +18,7 @@ RUN pip install --upgrade pip && pip install .
 COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
+COPY scripts ./scripts
 
 # The app runs unprivileged. /library is mounted read-only and /data must be writable by
 # this uid — compose creates /data as a named volume so ownership is handled there.
