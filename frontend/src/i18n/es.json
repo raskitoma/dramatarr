@@ -861,10 +861,7 @@
       "updated": "Actualizamos «{{title}}».",
       "historyHint": "Cuántos pedidos hay en cada estado.",
       "openCount": "{{count}} pedido sin resolver.",
-      "openCount_other": "{{count}} pedidos sin resolver.",
-      "prepareFolder": "Preparar carpeta",
-      "folderCreated": "Carpeta creada: {{path}}",
-      "folderExists": "La carpeta ya existía: {{path}}"
+      "openCount_other": "{{count}} pedidos sin resolver."
     }
   },
   "errors": {

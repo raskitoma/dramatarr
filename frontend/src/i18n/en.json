@@ -861,10 +861,7 @@
       "updated": "Updated “{{title}}”.",
       "historyHint": "How many requests sit in each status.",
       "openCount": "{{count}} request still open.",
-      "openCount_other": "{{count}} requests still open.",
-      "prepareFolder": "Prepare folder",
-      "folderCreated": "Folder created: {{path}}",
-      "folderExists": "Folder was already there: {{path}}"
+      "openCount_other": "{{count}} requests still open."
     }
   },
   "errors": {

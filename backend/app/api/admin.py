@@ -64,7 +64,6 @@ from app.schemas.library import DramadexStatus
 from app.schemas.requests import (
     AdminSeriesRequestOut,
     RequestCounts,
-    RequestFolderOut,
     RequestPatchIn,
     RequestStatusName,
 )
@@ -860,22 +859,6 @@ async def patch_request(
     """Answer one: change its status, leave the requester a note, or tie it to the series it
     became. Any subset — an admin who only wants to say "working on it" sends only a status."""
     return await requests_service.update(session, admin, request_id, body)
-
-
-@router.post("/requests/{request_id}/folder", response_model=RequestFolderOut)
-async def prepare_request_folder(session: SessionDep, request_id: str) -> RequestFolderOut:
-    """Create the destination directory for a request, named the way the scanner reads it.
-
-    This is the one wishlist route that touches the library mount, and all it does is `mkdir`.
-    Its value is that the folder is named canonically *before* anything lands in it: a scan of
-    `Fruit Dimension Orange Light Redemption (2025)` produces a series with that title and that
-    year, so there is nothing to correct in the editor and nothing for the renamer to fix
-    afterwards. A folder typed by hand almost never round-trips that cleanly.
-
-    Idempotent — running it twice reports the directory rather than failing.
-    """
-    path, created = await requests_service.prepare_folder(session, request_id)
-    return RequestFolderOut(path=path, created=created)
 
 
 @router.delete("/requests/{request_id}", response_model=Ok)

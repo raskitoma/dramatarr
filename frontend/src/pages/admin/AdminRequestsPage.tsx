@@ -27,7 +27,6 @@ import {
   useDeleteRequest,
   usePatchRequest,
   useRequestCounts,
-  usePrepareFolder,
   type AdminSeriesRequest,
   type RequestStatus,
 } from '@/api/requests'
@@ -50,12 +49,12 @@ import {
   CheckIcon,
   ClockIcon,
   ExternalLinkIcon,
-  FolderIcon,
   RequestIcon,
   TrashIcon,
 } from '@/components/icons'
 
 import { RequestAcquisition } from '@/components/admin/RequestAcquisition'
+import { useQueueEvents } from '@/hooks/useQueueEvents'
 import styles from './AdminRequestsPage.module.css'
 
 const PAGE_SIZE = 25
@@ -88,6 +87,11 @@ export function AdminRequestsPage() {
   const { t } = useTranslation()
   const [filter, setFilter] = useState<Filter>('pending')
   const [page, setPage] = useState(1)
+
+  // A download finishing fulfils requests from the worker, not from this page. The stream is
+  // what closes rows that are not rendered with an approved acquisition panel — a pending
+  // duplicate on another tab or page, and the counts.
+  useQueueEvents(true, { refreshRequestsOnOpen: true })
 
   const counts = useRequestCounts()
   const listing = useAdminRequests({ status: filter, page, pageSize: PAGE_SIZE })
@@ -213,7 +217,6 @@ function RequestRow({ row }: { row: AdminSeriesRequest }) {
   const toast = useToast()
   const patch = usePatchRequest()
   const remove = useDeleteRequest()
-  const folder = usePrepareFolder()
 
   const [replying, setReplying] = useState(false)
   const [reply, setReply] = useState(row.adminNote ?? '')
@@ -383,27 +386,6 @@ function RequestRow({ row }: { row: AdminSeriesRequest }) {
             {t('admin.requests.reopen')}
           </Button>
         )}
-
-        {/* Where to put the files. Named canonically before anything lands in it, so the
-            scan that picks them up already knows what they are. */}
-        <Button
-          size="sm"
-          loading={folder.isPending}
-          onClick={() =>
-            folder.mutate(row.id, {
-              onSuccess: (made) =>
-                toast.show(
-                  made.created
-                    ? t('admin.requests.folderCreated', { path: made.path })
-                    : t('admin.requests.folderExists', { path: made.path }),
-                  'success',
-                ),
-            })
-          }
-        >
-          <FolderIcon size="1em" aria-hidden="true" />
-          {t('admin.requests.prepareFolder')}
-        </Button>
 
         <IconButton
           label={t('admin.requests.deleteRow')}
