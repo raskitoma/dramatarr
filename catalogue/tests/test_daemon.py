@@ -119,3 +119,18 @@ def test_a_failing_tick_does_not_kill_the_daemon(db, monkeypatch) -> None:
     d.stop()
 
     assert calls["n"] >= 1, "the loop should have run despite the exception"
+
+
+def test_goodshort_gets_a_weekly_full_pass_on_its_own_day() -> None:
+    """GoodShort's incremental pass is bounded (30 pages / 3 stale pages), so
+    anything listed deeper is reachable only by a full pass -- and a full pass
+    nobody schedules is one that does not run."""
+    full = {
+        e.source_key: e.weekday
+        for e in daemon.SCHEDULE
+        if e.job_type == JobType.FULL_CATALOG
+    }
+    assert full["goodshort"] == 5, "Saturday"
+
+    weekly = [e.weekday for e in daemon.SCHEDULE if e.weekday is not None]
+    assert len(weekly) == len(set(weekly)), "no two weekly jobs share a night"

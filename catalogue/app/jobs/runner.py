@@ -138,15 +138,22 @@ def run_job(run_id: int) -> int:
             reporter = ProgressReporter(session, run_id, total=_initial_total(job_type))
             ctx = RunContext(
                 fetcher=None,
-                max_items=settings.max_items,
+                max_items=_max_items_for(job_type),
                 watermark=_watermark(session, source_id),
+                max_runtime_seconds=_max_runtime_for(job_type),
             )
 
-            def _cancelled() -> bool:
+            def _cancel_requested() -> bool:
                 if cancelled["flag"] or renewer.lost.is_set():
                     return True
                 session.expire_all()
                 return bool(session.get(SyncRun, run_id).cancel_requested)
+
+            def _cancelled() -> bool:
+                # The time budget is checked FIRST and without the database, so
+                # a job polling this in a tight loop stops on the deadline even
+                # if the cancel lookup itself is what has become slow.
+                return ctx.deadline_exceeded() or _cancel_requested()
 
             ctx.cancelled = _cancelled  # type: ignore[method-assign]
             ctx.on_progress = lambda done, total, phase: reporter.update(
@@ -170,8 +177,22 @@ def run_job(run_id: int) -> int:
             if renewer.lost.is_set():
                 state = RunState.FAILED
                 error = "lost the source lease mid-run; another worker took it"
-            elif _cancelled():
+            elif _cancel_requested():
                 state = RunState.CANCELLED
+            elif ctx.timed_out:
+                # FAILED, not CANCELLED and not SUCCEEDED. Nobody asked for
+                # this stop, and a run that silently ended early would look
+                # like a complete one -- and would advance the watermark over
+                # everything it never reached. `timed_out` is latched by the
+                # job's own cancel checks, so a job that finished its work
+                # before anything noticed the deadline is still a success.
+                state = RunState.FAILED
+                error = (
+                    f"max runtime exceeded ({int(ctx.max_runtime_seconds or 0)}s);"
+                    " stopped early, partial stats kept"
+                )
+                stats["timed_out"] = True
+                log.warning("run %s stopped: %s", run_id, error)
             reporter.finish(stats.get("reparsed") or stats.get("discovered", 0))
             _persist_breaker(session, source_id, breaker)
 
@@ -186,16 +207,39 @@ def run_job(run_id: int) -> int:
             with session_scope() as session:
                 run = session.get(SyncRun, run_id)
                 if run is not None:
-                    run.state = state
-                    run.error = error
-                    run.finished_at = datetime.now(UTC)
+                    if run.state in (RunState.PENDING, RunState.RUNNING):
+                        if state is RunState.CANCELLED and run.error:
+                            # Nobody cancelled this: the scheduler's runtime
+                            # backstop asked us to stop, and left its reason on
+                            # the row. A bare CANCELLED would erase it.
+                            state, error = RunState.FAILED, run.error
+                        run.state = state
+                        run.error = error
+                        run.finished_at = datetime.now(UTC)
+                    else:
+                        # The scheduler already closed this run -- it reaped it
+                        # for exceeding the hard runtime backstop and sent us
+                        # SIGTERM. Writing our own verdict over that replaced
+                        # "max runtime exceeded (reaped)" with a bare CANCELLED
+                        # and erased the only record of why the run ended.
+                        state = run.state
                     # Keep whatever the job managed to report, even on failure:
                     # partial stats are the only clue to where it stopped.
                     run.stats_json = json.dumps(stats, default=str)
                     # A watermark is a promise that everything before it was
                     # processed. Advancing it on a failed or cancelled run
                     # silently skips whatever that run did not get to.
-                    if state is RunState.SUCCEEDED:
+                    #
+                    # A capped incremental is the same case wearing SUCCEEDED:
+                    # it processed `max_items` titles and stopped, and adapters
+                    # record the newest id they LISTED, not the newest they
+                    # handed over. Holding the watermark lets the next run skip
+                    # what this one ingested (known_ids) and drain the rest; it
+                    # advances on the first run that finishes below the cap.
+                    capped = job_type == JobType.INCREMENTAL and bool(
+                        stats.get("cap_reached")
+                    )
+                    if state is RunState.SUCCEEDED and not capped:
                         _save_watermark(session, source_id, stats.get("watermark"))
         finally:
             renewer.stop()
@@ -203,6 +247,29 @@ def run_job(run_id: int) -> int:
                 locks.release(session, source_id, pid)
 
     return 0 if state is RunState.SUCCEEDED else 1
+
+
+def _max_items_for(job_type: str) -> int:
+    """The item cap for a job. 0 means uncapped.
+
+    Incremental has its own, because the two caps answer different questions:
+    `max_items` bounds a full crawl while parsers are being proven, and a daily
+    incremental needs a bound that holds for good, so one night's backlog cannot
+    turn it back into a full crawl.
+    """
+    if job_type == JobType.INCREMENTAL:
+        return max(0, settings.incremental_max_items)
+    return settings.max_items
+
+
+def _max_runtime_for(job_type: str) -> float | None:
+    """The wall-clock budget for a job, or None for unlimited."""
+    seconds = (
+        settings.full_max_run_seconds
+        if job_type == JobType.FULL_CATALOG
+        else settings.max_run_seconds
+    )
+    return float(seconds) if seconds and seconds > 0 else None
 
 
 def _initial_total(job_type: str) -> int | None:
