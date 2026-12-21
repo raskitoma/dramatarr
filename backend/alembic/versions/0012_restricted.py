@@ -37,9 +37,16 @@ ADULT_RATINGS = ("NC-17", "R", "TV-MA", "X", "XXX", "18+", "R18+", "NR-18")
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("series") as batch:
-        batch.add_column(
-            sa.Column("restricted", sa.Boolean(), nullable=False, server_default=sa.false())
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.add_column(
+                sa.Column("restricted", sa.Boolean(), nullable=False, server_default=sa.false())
+            )
+    else:
+        op.add_column(
+            "series",
+            sa.Column("restricted", sa.Boolean(), nullable=False, server_default=sa.false()),
         )
 
     series = sa.table(
@@ -54,5 +61,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("series") as batch:
-        batch.drop_column("restricted")
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.drop_column("restricted")
+    else:
+        op.drop_column("series", "restricted")

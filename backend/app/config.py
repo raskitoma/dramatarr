@@ -80,6 +80,10 @@ class Settings(BaseSettings):
         return self.environment.lower() in {"production", "prod"}
 
     @property
+    def is_postgres(self) -> bool:
+        return self.database_url.startswith(("postgres", "postgresql"))
+
+    @property
     def webauthn_origins(self) -> list[str]:
         return [o.strip() for o in self.webauthn_origin.split(",") if o.strip()]
 

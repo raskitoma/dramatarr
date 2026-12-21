@@ -32,10 +32,18 @@ depends_on: str | None = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("series_requests") as batch:
-        batch.add_column(sa.Column("seen_at", sa.DateTime(), nullable=True))
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series_requests") as batch:
+            batch.add_column(sa.Column("seen_at", sa.DateTime(), nullable=True))
+    else:
+        op.add_column("series_requests", sa.Column("seen_at", sa.DateTime(), nullable=True))
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("series_requests") as batch:
-        batch.drop_column("seen_at")
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series_requests") as batch:
+            batch.drop_column("seen_at")
+    else:
+        op.drop_column("series_requests", "seen_at")

@@ -5,8 +5,9 @@ from typing import Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
-from sqlalchemy import func, select, update
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import Executable, func, select
+from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.dialects import sqlite as sqlite_dialect
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
 from app.errors import AppError, Forbidden, NotFound
@@ -102,11 +103,20 @@ async def list_blocks(session: SessionDep, admin: AdminUser) -> list[dict[str, s
     return [{"id": row.id, "email": row.email} for row in rows]
 
 
+def _upsert_block(user_id: str) -> Executable:
+    """Dialect-dispatched INSERT ... ON CONFLICT DO NOTHING."""
+    from app.db import get_engine
+
+    if get_engine().dialect.name == "postgresql":
+        return pg_dialect.insert(ReportBlock).values(user_id=user_id).on_conflict_do_nothing()
+    return sqlite_dialect.insert(ReportBlock).values(user_id=user_id).on_conflict_do_nothing()
+
+
 @router.put("/admin/reports/blocks/{user_id}", status_code=204)
 async def block_reporter(user_id: str, session: SessionDep, admin: AdminUser) -> None:
     if await session.get(User, user_id) is None:
         raise NotFound("User")
-    await session.execute(insert(ReportBlock).values(user_id=user_id).on_conflict_do_nothing())
+    await session.execute(_upsert_block(user_id))
 
 
 @router.delete("/admin/reports/blocks/{user_id}", status_code=204)
@@ -127,19 +137,31 @@ async def update_report(
     if body.closed is not None:
         report.closed = body.closed
     if note := body.note.strip():
+        import json as _json
+
+        from sqlalchemy import text
+
+        from app.db import get_engine
+
         await session.flush()
-        await session.execute(
-            update(Report)
-            .where(Report.id == report.id)
-            .values(
-                notes=func.json_insert(
-                    Report.notes,
-                    "$[#]",
-                    func.json_object(
-                        "author", admin.email, "message", note, "at", utcnow().isoformat()
-                    ),
-                )
+        new_note = _json.dumps({"author": admin.email, "message": note, "at": utcnow().isoformat()})
+        if get_engine().dialect.name == "postgresql":
+            await session.execute(
+                text(
+                    "UPDATE reports SET notes = CAST("
+                    "COALESCE(CAST(notes AS jsonb), CAST('[]' AS jsonb))"
+                    " || CAST(:note AS jsonb) AS json) "
+                    "WHERE id = :id"
+                ),
+                {"note": f"[{new_note}]", "id": report.id},
             )
-        )
+        else:
+            await session.execute(
+                text(
+                    "UPDATE reports SET notes = json_insert("
+                    "COALESCE(notes, '[]'), '$[#]', json(:note)) WHERE id = :id"
+                ),
+                {"note": new_note, "id": report.id},
+            )
         await session.refresh(report)
     return report

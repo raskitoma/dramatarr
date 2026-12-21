@@ -42,23 +42,37 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.add_column(
         "users",
-        sa.Column("is_protected", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("is_protected", sa.Boolean(), nullable=False, server_default=sa.text("false")),
     )
-    # `id` breaks a tie on identical timestamps so the statement is deterministic; SQLite is
-    # the only shipped backend, hence the 0/1 comparison on `is_active`.
-    op.execute(
-        """
-        UPDATE users
-           SET is_protected = 1
-         WHERE id = (
-                 SELECT id
-                   FROM users
-                  WHERE role = 'admin' AND is_active = 1
-                  ORDER BY created_at ASC, id ASC
-                  LIMIT 1
-               )
-        """
-    )
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        op.execute(
+            """
+            UPDATE users
+               SET is_protected = 1
+             WHERE id = (
+                     SELECT id
+                       FROM users
+                      WHERE role = 'admin' AND is_active = 1
+                      ORDER BY created_at ASC, id ASC
+                      LIMIT 1
+                   )
+            """
+        )
+    else:
+        op.execute(
+            """
+            UPDATE users
+               SET is_protected = true
+             WHERE id = (
+                     SELECT id
+                       FROM users
+                      WHERE role = 'admin' AND is_active = true
+                      ORDER BY created_at ASC, id ASC
+                      LIMIT 1
+                   )
+            """
+        )
 
 
 def downgrade() -> None:
