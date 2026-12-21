@@ -1,18 +1,21 @@
 """Authenticated feedback intake and administrator-only triage."""
 
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
-from sqlalchemy import Executable, func, select
+from sqlalchemy import CursorResult, Executable, case, delete, func, select
 from sqlalchemy.dialects import postgresql as pg_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
-from app.errors import AppError, Forbidden, NotFound
+from app.errors import AppError, Conflict, Forbidden, NotFound
 from app.models import User
 from app.models.reports import Report, ReportBlock
+from app.schemas.admin import DeletedOut
+from app.schemas.common import APIModel, Ok
+from app.services import audit
 from app.utils.time import as_aware, utcnow
 
 router = APIRouter()
@@ -62,6 +65,12 @@ class ReportPatch(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+class ReportSummaryOut(APIModel):
+    total: int
+    open: int
+    closed: int
+
+
 @router.post("/reports", status_code=204)
 async def submit_report(body: ReportIn, session: SessionDep, user: CurrentUser) -> None:
     if await session.get(ReportBlock, user.id):
@@ -91,6 +100,36 @@ async def list_reports(
             | ((Report.created_at == last.created_at) & (Report.id < last.id))
         )
     return list(await session.scalars(query))
+
+
+# Static paths are registered before `/admin/reports/{report_id}` so none of them can ever
+# be resolved as a report id.
+@router.get("/admin/reports/summary", response_model=ReportSummaryOut)
+async def report_summary(session: SessionDep, admin: AdminUser) -> ReportSummaryOut:
+    row = (
+        await session.execute(
+            select(
+                func.count(Report.id),
+                func.coalesce(func.sum(case((Report.closed.is_(True), 1), else_=0)), 0),
+            )
+        )
+    ).one()
+    total, closed = int(row[0] or 0), int(row[1] or 0)
+    return ReportSummaryOut(total=total, open=total - closed, closed=closed)
+
+
+@router.delete("/admin/reports/closed", response_model=DeletedOut)
+async def clear_closed_reports(
+    session: SessionDep, admin: AdminUser, category: Category | None = None
+) -> DeletedOut:
+    statement = delete(Report).where(Report.closed.is_(True))
+    if category is not None:
+        statement = statement.where(Report.category == category)
+    result = await session.execute(statement)
+    deleted = int(cast("CursorResult[Any]", result).rowcount or 0)
+    detail: dict[str, Any] = {"deleted": deleted, "category": category}
+    await audit.record(session, admin.id, "report.clear_closed", "report", None, detail)
+    return DeletedOut(deleted=deleted)
 
 
 @router.get("/admin/reports/blocks")
@@ -165,3 +204,24 @@ async def update_report(
             )
         await session.refresh(report)
     return report
+
+
+@router.delete("/admin/reports/{report_id}", response_model=Ok)
+async def delete_report(report_id: str, session: SessionDep, admin: AdminUser) -> Ok:
+    report = await session.get(Report, report_id)
+    if report is None:
+        raise NotFound("Report")
+    if not report.closed:
+        raise Conflict("REPORT_NOT_CLOSED", "Only closed reports can be deleted")
+    category = report.category
+    reporter = report.reporter
+    # Conditional delete: if another admin reopened the report between the read above and
+    # this statement, nothing matches and the open report survives.
+    result = await session.execute(
+        delete(Report).where(Report.id == report_id, Report.closed.is_(True))
+    )
+    if int(cast("CursorResult[Any]", result).rowcount or 0) == 0:
+        raise Conflict("REPORT_NOT_CLOSED", "Only closed reports can be deleted")
+    detail = {"category": category, "reporter": reporter}
+    await audit.record(session, admin.id, "report.delete", "report", report_id, detail)
+    return Ok()
