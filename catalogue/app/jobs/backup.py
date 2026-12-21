@@ -85,15 +85,14 @@ def run_backup_any(db_url: str, dest_dir: Path, *, keep: int = 7) -> dict:
 
 
 def _backup_to_sqlite(db_url: str, dest_dir: Path, *, keep: int) -> dict:
-    from app.jobs.migrate_engine import copy_database, verify
+    from app.jobs.migrate_engine import copy_and_verify
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = dest_dir / f"dramadex-{stamp}.db"
     target_url = f"sqlite:///{target}"
 
-    copy_database(db_url, target_url)
-    report = verify(db_url, target_url)
+    report = copy_and_verify(db_url, target_url)
 
     check = sqlite3.connect(target)
     try:
