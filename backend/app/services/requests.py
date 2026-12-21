@@ -30,8 +30,13 @@ household of six people is a price worth paying for never showing the same card 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import secrets
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -85,7 +90,8 @@ _MAX_TMDB_ENRICH = 6
 #: problem than pagination would solve.
 MAX_OWN_REQUESTS = 200
 
-DEFAULT_SEARCH_LIMIT = 12
+#: Ten per page, ordered by relevance, with "load more" asking for the next ten.
+DEFAULT_SEARCH_LIMIT = 10
 MAX_SEARCH_LIMIT = 30
 
 
@@ -300,35 +306,179 @@ def _candidate_from(
     )
 
 
+#: How many briefs each DramaDex search is read to, on every page alike.
+#:
+#: Fixed rather than derived from `offset`, and that is what keeps page three consistent with
+#: page one. A cast match is "credited and *not* also a title hit"; reading the title ranking
+#: only as deep as the current page made a show at title rank 50 a cast match on page one and
+#: a title match again on page three — once on each. Reading the same window every time makes
+#: the merged list a pure function of the indexer's answer. 200 is DramaDex's own cap on a
+#: page and on a `?q=` ranking (`search_ids`), so the title window is the whole ranking.
+SEARCH_WINDOW = dramadex.MAX_LIMIT
+
+#: Safety bound on following `next_cursor` while filling a window.
+_MAX_WINDOW_PAGES = 4
+
+#: Upper bound on `offset`. The window is far shorter; past it a page is simply empty.
+MAX_SEARCH_OFFSET = 1000
+
+
 async def _dramadex_page(
-    client: dramadex.DramadexClient, limit: int, **params: Any
+    client: dramadex.DramadexClient, want: int, **params: Any
 ) -> list[dramadex.DramadexTitle] | None:
-    """One call. `None` on failure, which is *not* the same as an empty page.
+    """Up to `want` *brief* rows, in the indexer's order. `None` on failure, which is *not*
+    the same as an empty page.
 
     Not an exception, because a member typing a title should never meet a stack trace because a
     container is restarting. But not `[]` either: that made a dead indexer, a rotated key and a
     5xx all indistinguishable from "no such show", and the screen then told the member to check
     their spelling for a title the household already owns.
+
+    Briefs only. These rows decide the *order*; the synopsis a card needs comes from
+    `DramadexClient.detailed`, which refetches each row from `titles/{id}` and is therefore run
+    on the one page being returned (`_detail_slice`), never on the whole window.
+
+    Follows `next_cursor` until `want` rows arrived. A failure after the first page keeps what
+    already arrived: the indexer answered, and a shorter window is better than no results.
+    """
+    items: list[dramadex.DramadexTitle] = []
+    seen: set[int] = set()
+    cursor: str | None = None
+    for _ in range(_MAX_WINDOW_PAGES):
+        try:
+            page = await client.search(
+                limit=min(dramadex.MAX_LIMIT, want - len(items)), cursor=cursor, **params
+            )
+        except AppError as exc:
+            log.info("dramadex wishlist search failed (%s)", exc.code)
+            if cursor is None:
+                return None
+            break
+        for found in page.items:
+            if found.id not in seen:
+                seen.add(found.id)
+                items.append(found)
+        cursor = page.next_cursor
+        if not cursor or len(items) >= want or not page.items:
+            break
+    return items[:want]
+
+
+async def _detail_slice(
+    client: dramadex.DramadexClient, briefs: Sequence[dramadex.DramadexTitle]
+) -> dict[int, dramadex.DramadexTitle]:
+    """The returned page, refetched in detail — or the `GET /titles` snippet is always the
+    empty string: the search payload sends no synopsis at all. See `DramadexClient.detailed`,
+    which keeps a row's brief self when its own detail call fails."""
+    page = await client.detailed(dramadex.SearchPage(items=list(briefs)))
+    return {found.id: found for found in page.items}
+
+
+def _name_key(value: str) -> str:
+    return " ".join((value or "").casefold().split())
+
+
+def _name_tier(name: str, query: str) -> int:
+    """How well a person's name answers the typed text. Lower is better.
+
+    0 the whole name, 1 the start of the name, 2 the start of one of its words, 3 anywhere.
+    """
+    name, query = _name_key(name), _name_key(query)
+    if not query:
+        return 3
+    if name == query:
+        return 0
+    if name.startswith(query):
+        return 1
+    if any(word.startswith(query) for word in name.split()):
+        return 2
+    return 3
+
+
+#: Rank of a cast match whose credit nobody resolved — `?person=` found it, but none of the
+#: people `GET /people?q=` returned is credited on it (or their lookup failed).
+_UNRESOLVED_TIER = 4
+
+#: How much of the roster `GET /people?q=` is asked for. The indexer answers *alphabetically*,
+#: not by relevance, so asking for five let "Adam Abbott" … "Adam Bell" crowd an exact "Adam"
+#: out of the answer and left every one of his titles in the unresolved tier. 50 is the
+#: client's (and the indexer's) cap; the roster is ranked here, by `_name_tier`.
+PEOPLE_ROSTER = 50
+
+#: How many of the best-ranked people have their credits fetched (one `GET /people/{id}` each).
+_PEOPLE_DETAILS = 5
+
+#: …raised to at most this many when more than `_PEOPLE_DETAILS` people are whole-name or
+#: name-prefix matches, so a tie among strong matches is not cut by the alphabet either.
+_PEOPLE_DETAILS_STRONG = 8
+
+
+@dataclass(frozen=True)
+class _People:
+    """What the roster lookup resolved. `ok` is False when it failed (not when it was empty)."""
+
+    tiers: dict[int, int]
+    #: Title id → the name to print on a cast card for it. See `_dramadex_people`.
+    names: dict[int, str]
+    #: Printed on every cast card when the roster named exactly one person.
+    sole: str
+    ok: bool
+
+
+async def _dramadex_people(client: dramadex.DramadexClient, text: str) -> _People:
+    """Who the typed text is the name of, and how well each title's credit matches it.
+
+    Empty on failure, like its siblings. `tiers` maps a title id to the best `_name_tier` of
+    anyone credited on it, read from each chosen person's own record. That is what lets cast
+    matches be ordered by *relevance*: `?person=` answers in (updated_at, id) order and never
+    says whose name it matched, so without this a show starring "Adam" would rank wherever the
+    last sync happened to leave it.
+
+    WHO GETS NAMED ON A CARD. The card must not guess, so a name is printed only when it is
+    known to be the person:
+
+    * exactly one person in the whole roster answer → that person, on every cast card (the
+      only person the indexer knows by that text);
+    * otherwise exactly one *whole-name* match → that person, but only on the titles their own
+      record credits them on. "Adam Daniel" beside "Adam Daniels" names Adam Daniel on his
+      shows and nobody on the others;
+    * otherwise nobody: the card says it matched the cast and stops.
     """
     try:
-        # In detail, or the snippet below is always the empty string: `GET /titles` sends no
-        # synopsis at all. See `DramadexClient.detailed`.
-        page = await client.detailed(await client.search(limit=limit, **params))
-    except AppError as exc:
-        log.info("dramadex wishlist search failed (%s)", exc.code)
-        return None
-    return page.items
-
-
-async def _dramadex_people(
-    client: dramadex.DramadexClient, text: str
-) -> tuple[dramadex.Person, ...]:
-    """Who the typed text is the name of, or nothing. Empty on failure, like its siblings."""
-    try:
-        return await client.people(text, limit=5)
+        roster = await client.people(text, limit=PEOPLE_ROSTER)
     except AppError as exc:
         log.info("dramadex people lookup failed (%s)", exc.code)
-        return ()
+        return _People({}, {}, "", ok=False)
+
+    def rank(person: dramadex.Person) -> tuple[int, str, int]:
+        return (_name_tier(person.name, text), _name_key(person.name), person.id)
+
+    ranked = sorted(roster, key=rank)
+    strong = sum(1 for person in ranked if _name_tier(person.name, text) <= 1)
+    chosen = ranked[: max(_PEOPLE_DETAILS, min(strong, _PEOPLE_DETAILS_STRONG))]
+
+    async def credits(person: dramadex.Person) -> dramadex.Person | None:
+        try:
+            return await client.person(person.id)
+        except AppError as exc:
+            log.info("dramadex person %s lookup failed (%s)", person.id, exc.code)
+            return None
+
+    exact = [person for person in roster if _name_tier(person.name, text) == 0]
+    tiers: dict[int, int] = {}
+    names: dict[int, str] = {}
+    for person, full in zip(
+        chosen, await asyncio.gather(*(credits(p) for p in chosen)), strict=True
+    ):
+        if full is None:
+            continue
+        tier = _name_tier(person.name, text)
+        for title in full.titles:
+            tiers[title.id] = min(tier, tiers.get(title.id, tier))
+            if len(exact) == 1 and person.id == exact[0].id:
+                names[title.id] = person.name
+    sole = roster[0].name if len(roster) == 1 else ""
+    return _People(tiers, names, sole, ok=True)
 
 
 #: The share of a wishlist page that cast matches may claim when there are any. Half, because
@@ -337,16 +487,230 @@ async def _dramadex_people(
 PERSON_SHARE = 2
 
 
+def _interleave(titled: Sequence[Any], credited: Sequence[Any], limit: int) -> list[Any]:
+    """One ordered list out of the two rankings, built page by page.
+
+    THE RULE. The list is cut into blocks of `limit` (one block = one page). Each block takes:
+
+    1. up to `limit // PERSON_SHARE` cast matches are reserved (fewer if fewer remain);
+    2. the rest of the block is filled with the next title matches, in DramaDex's relevance
+       order;
+    3. if titles ran out, the leftover room goes to more cast matches;
+    4. the block lists its title matches first, then its cast matches.
+
+    Block one is exactly what the single-page search always returned — titles first, but
+    never so many that the cast matches fall off the page — and every later block applies the
+    same rule to what is left. Both inputs are fixed lists, so the result is the same on every
+    request and `merged[offset:offset + limit]` neither repeats nor skips across pages. It
+    depends on `limit`, which is why the client keeps one page size for one query.
+    """
+    reserve = limit // PERSON_SHARE
+    out: list[Any] = []
+    t = c = 0
+    while t < len(titled) or c < len(credited):
+        cast = min(len(credited) - c, reserve)
+        titles = min(len(titled) - t, limit - cast)
+        cast = min(len(credited) - c, limit - titles)
+        out.extend(titled[t : t + titles])
+        out.extend(credited[c : c + cast])
+        t += titles
+        c += cast
+    return out
+
+
+@dataclass(frozen=True)
+class _Window:
+    """One query's complete answer from the indexer, before it is cut into pages."""
+
+    titled: tuple[dramadex.DramadexTitle, ...]
+    credited: tuple[dramadex.DramadexTitle, ...]
+    confirmed: frozenset[int]
+    #: Title id → person printed on its card (only for `confirmed` titles).
+    names: dict[int, str]
+    #: Both rankings answered (whether the roster did is tracked separately).
+    complete: bool
+    reached: bool
+    #: Both rankings AND the roster answered, so the merged order is the real one. Only a
+    #: stable window is cached, given a snapshot, or allowed to offer another page.
+    stable: bool = False
+    #: The id a client sends back with "load more" to get a slice of this exact window.
+    snapshot: str | None = None
+
+
+#: How long a query's window is reused, and how many queries are kept.
+#:
+#: "Load more" re-asks the same query seconds later, and rebuilding the window costs two
+#: 200-row searches (each brief a poster and studio lookup in the catalogue) plus the roster.
+#: Reusing it is cheaper. Short enough that a new sync shows up on a *new* search within a
+#: minute; small enough to be irrelevant in memory. Only stable answers are stored: a failure
+#: is never remembered.
+WINDOW_TTL_SECONDS = 60.0
+WINDOW_CACHE_SIZE = 64
+
+#: How long a page-one answer can still be continued. The query cache above is for cost; this
+#: one is for correctness. Page one hands out the window's `snapshot` id, and every "load
+#: more" that sends it back is cut from that same list — so a sync, or the query cache
+#: expiring and being rebuilt in a different order, can never repeat or skip a card across
+#: the cut. Past this, the continuation is refused (409 `REQUEST_SEARCH_EXPIRED`) and the
+#: client starts over from page one, rather than silently mixing two rankings. Sliding: each
+#: page served keeps the snapshot alive for another five minutes.
+SNAPSHOT_TTL_SECONDS = 300.0
+SNAPSHOT_CACHE_SIZE = 64
+
+_WindowKey = tuple[str, str, str]
+
+_windows: OrderedDict[_WindowKey, tuple[float, _Window]] = OrderedDict()
+_snapshots: OrderedDict[str, tuple[float, _WindowKey, _Window]] = OrderedDict()
+
+
+def clear_search_cache() -> None:
+    _windows.clear()
+    _snapshots.clear()
+
+
+def _window_key(client: dramadex.DramadexClient, text: str) -> _WindowKey:
+    # The key is hashed rather than kept: two households' settings never share an entry, and
+    # the secret never sits in a dict someone might log.
+    #
+    # The text is the exact (whitespace-collapsed) string sent upstream, case and all. Folding
+    # it here would let two queries the catalogue answers differently share an entry: Python's
+    # `casefold()` turns "Straße" into "strasse", while the catalogue's lower()/ILIKE keeps
+    # them apart.
+    secret = hashlib.sha256(client.api_key.encode()).hexdigest()
+    return (client.base_url, secret, text)
+
+
+def _cached_window(key: _WindowKey) -> _Window | None:
+    hit = _windows.get(key)
+    if hit is None:
+        return None
+    stored, window = hit
+    if time.monotonic() - stored > WINDOW_TTL_SECONDS:
+        _windows.pop(key, None)
+        return None
+    _windows.move_to_end(key)
+    return window
+
+
+def _store_window(key: _WindowKey, window: _Window) -> None:
+    _windows[key] = (time.monotonic(), window)
+    _windows.move_to_end(key)
+    while len(_windows) > WINDOW_CACHE_SIZE:
+        _windows.popitem(last=False)
+
+
+def _snapshot_window(key: _WindowKey, snapshot: str) -> _Window | None:
+    """The window page one was cut from, if it is still held — and only for the same query
+    against the same indexer. An id from another query or household reads as expired."""
+    hit = _snapshots.get(snapshot)
+    if hit is None:
+        return None
+    stored, owner, window = hit
+    if owner != key or time.monotonic() - stored > SNAPSHOT_TTL_SECONDS:
+        if owner == key:
+            _snapshots.pop(snapshot, None)
+        return None
+    _snapshots[snapshot] = (time.monotonic(), owner, window)
+    _snapshots.move_to_end(snapshot)
+    return window
+
+
+def _store_snapshot(key: _WindowKey, window: _Window) -> None:
+    assert window.snapshot is not None
+    _snapshots[window.snapshot] = (time.monotonic(), key, window)
+    _snapshots.move_to_end(window.snapshot)
+    while len(_snapshots) > SNAPSHOT_CACHE_SIZE:
+        _snapshots.popitem(last=False)
+
+
+async def _dramadex_window(client: dramadex.DramadexClient, text: str) -> _Window:
+    """The two rankings and the roster for `text` — from the cache when it is fresh.
+
+    No lock: this runs on one event loop, and the dict is only touched between awaits. Two
+    concurrent misses for one query both ask the indexer and the second store wins, which
+    costs one redundant lookup and nothing else (each keeps its own snapshot id).
+    """
+    key = _window_key(client, text)
+    cached = _cached_window(key)
+    if cached is not None:
+        return cached
+
+    # Three lookups, raced. The third is what stops the card lying about whose name it is: the
+    # indexer's `?person=` takes a *partial* name and never says which person it matched, so
+    # echoing the query back printed "Reparto: «herr»" on twelve cards whose actual actor was
+    # Marc Herrmann every time. `GET /people?q=` resolves that — see `_dramadex_people` for
+    # when a card is allowed to name anybody.
+    by_title, by_person, people = await asyncio.gather(
+        _dramadex_page(client, SEARCH_WINDOW, query=text),
+        _dramadex_page(client, SEARCH_WINDOW, person=text),
+        _dramadex_people(client, text),
+    )
+
+    # Answered at all? `try_client` only reads two settings rows — it never opens a socket — so
+    # without this the screen could say "we looked and found nothing" while nothing had been
+    # asked. Either title search reaching the indexer is enough to call it reachable; the name
+    # lookup is not, because an indexer with no `/people` route would read as an outage.
+    reached = by_title is not None or by_person is not None
+    complete = by_title is not None and by_person is not None
+    titled = by_title or []
+    credits = by_person or []
+
+    # A title the *person* search also returned is marked even though the title search reached
+    # it first. Measured on "Adam Daniel": seven cards came back by title, five of them his and
+    # two coincidental, and without this the two look exactly as relevant as the five.
+    confirmed = frozenset(found.id for found in credits)
+    titled_ids = {found.id for found in titled}
+    credited = sorted(
+        (found for found in credits if found.id not in titled_ids),
+        key=lambda found: (people.tiers.get(found.id, _UNRESOLVED_TIER), found.id),
+    )
+    names = {
+        tid: (people.sole or people.names.get(tid, ""))
+        for tid in confirmed
+        if people.sole or tid in people.names
+    }
+    # A roster failure changes the cast order (everything falls to the unresolved tier), so it
+    # counts as unstable too: the degraded order is neither stored nor continued.
+    stable = complete and people.ok
+    window = _Window(
+        titled=tuple(titled),
+        credited=tuple(credited),
+        confirmed=confirmed,
+        names=names,
+        complete=complete,
+        reached=reached,
+        stable=stable,
+        snapshot=secrets.token_urlsafe(12) if stable else None,
+    )
+    if stable:
+        _store_window(key, window)
+        _store_snapshot(key, window)
+    return window
+
+
 async def _dramadex_search(
-    session: AsyncSession, text: str, limit: int
-) -> tuple[list[RequestCandidate], bool]:
-    """Wishlist cards from the household's own indexer, or an empty list.
+    session: AsyncSession, text: str, limit: int, offset: int = 0, snapshot: str | None = None
+) -> tuple[list[RequestCandidate], bool, bool, str | None]:
+    """One page of wishlist cards from the household's own indexer, whether the indexer
+    answered, whether there is another page, and the snapshot id to continue it with.
 
     Asked **twice**: once as a title and once as a person. DramaDex indexes the cast of ~2300
     titles and answers `?person=` on a case-insensitive partial name, and short drama is the
     genre where the actor is the thing a member remembers — these shows are retitled between
-    platforms and the face is not. The two calls are independent HTTP requests and touch no
+    platforms and the face is not. The calls are independent HTTP requests and touch no
     session, so they are raced.
+
+    ORDER, which is what makes "load more" safe:
+
+    * title matches keep DramaDex's relevance order — exact title or alias, then every term,
+      then any term; ties broken by title id on the indexer's side;
+    * cast-only matches are ranked by how well the credited person's name matches the text
+      (`_name_tier`: whole name, name prefix, word prefix, anywhere, unresolved), ties by
+      title id;
+    * the two are merged by `_interleave`, de-duplicated by key across the whole list, and
+      the page is `merged[offset:offset + limit]`.
+
+    Only that page is refetched in detail.
 
     `key` is the DramaDex id, which makes it stable across spellings — the same show found by
     two different queries collapses to one wishlist row instead of two, and it is also what
@@ -354,51 +718,63 @@ async def _dramadex_search(
     """
     client = await dramadex.try_client(session)
     if client is None:
-        return [], False
+        return [], False, False, None
 
-    # Three calls, raced. The third is what stops the card lying about whose name it is: the
-    # indexer's `?person=` takes a *partial* name and never says which person it matched, so
-    # echoing the query back printed "Reparto: «herr»" on twelve cards whose actual actor was
-    # Marc Herrmann every time. `GET /people?q=` resolves that, and only when it resolves to
-    # exactly one person is anybody named — with several, the card says it matched the cast and
-    # stops, because attributing one of them per title would be a guess.
-    by_title, by_person, named = await asyncio.gather(
-        _dramadex_page(client, limit, query=text),
-        _dramadex_page(client, limit, person=text),
-        _dramadex_people(client, text),
-    )
-    person_name = named[0].name if len(named) == 1 else ""
+    if offset > 0 and snapshot:
+        # A continuation that names its page one is cut from exactly that list, or refused.
+        # Rebuilding instead would apply the old offset to whatever the indexer ranks *now* —
+        # a sync in between repeats or skips cards with nothing on screen to say so.
+        held = _snapshot_window(_window_key(client, text), snapshot)
+        if held is None:
+            raise AppError(
+                "REQUEST_SEARCH_EXPIRED",
+                "These search results expired; search again from the first page",
+                409,
+                {"offset": offset},
+            )
+        window = held
+    else:
+        # No snapshot: page one, or a client from before snapshots existed (which keeps the
+        # older best-effort behaviour of reusing or rebuilding the query's window).
+        window = await _dramadex_window(client, text)
 
-    # Answered at all? `try_client` only reads two settings rows — it never opens a socket — so
-    # without this the screen could say "we looked and found nothing" while nothing had been
-    # asked. Either title search reaching the indexer is enough to call it reachable; the name
-    # lookup is not, because an indexer with no `/people` route would read as an outage.
-    reached = by_title is not None or by_person is not None
-    by_title = by_title or []
-    by_person = by_person or []
-
-    # A title the *person* search also returned is marked even though the title search reached
-    # it first. Measured on "Adam Daniel": seven cards came back by title, five of them his and
-    # two coincidental, and without this the two look exactly as relevant as the five.
-    confirmed = {found.id for found in by_person}
-    titled = [
-        _candidate_from(
-            found,
-            person=person_name if found.id in confirmed else "",
-            by_cast=found.id in confirmed,
+    # A later page needs the *same* list page one was cut from. If either ranking failed, the
+    # merged list is a different one — offset 10 of a title-only list skips cast cards page one
+    # never showed — and an empty 200 would read as "that was the last page": the button
+    # disappears and nothing says why. So a continuation fails loudly instead, and the client
+    # keeps what it has and offers a retry. Page one keeps its old behaviour: whatever answered
+    # is shown, because something beats nothing when there is no earlier page to protect.
+    if offset > 0 and not window.complete:
+        raise AppError(
+            "DRAMADEX_UNREACHABLE",
+            "Could not reach DramaDex for the next page",
+            502,
+            {"offset": offset},
         )
-        for found in by_title
-    ]
-    seen = {card.key for card in titled}
-    credited = [
-        _candidate_from(found, person=person_name, by_cast=True)
-        for found in by_person
-        if f"dramadex:{found.id}" not in seen
-    ]
 
-    # Titles first, but never so many that the cast matches fall off the page entirely.
-    room = limit - min(len(credited), limit // PERSON_SHARE)
-    return [*titled[:room], *credited][:limit], reached
+    merged: list[dramadex.DramadexTitle] = []
+    seen: set[int] = set()
+    for found in _interleave(window.titled, window.credited, limit):
+        if found.id not in seen:
+            seen.add(found.id)
+            merged.append(found)
+
+    page = merged[offset : offset + limit]
+    # Another page is only offered from a stable window. Page one built while a ranking or the
+    # roster was down is a different list from the one a later request would cut (the cast
+    # cards it lacked, or ranked differently, take slots once the indexer recovers), so it
+    # shows what it has and stops there — the member searches again to see the rest.
+    has_more = window.stable and len(merged) > offset + limit
+    detailed = await _detail_slice(client, page) if page else {}
+    cards = [
+        _candidate_from(
+            detailed.get(found.id, found),
+            person=window.names.get(found.id, ""),
+            by_cast=found.id in window.confirmed,
+        )
+        for found in page
+    ]
+    return cards, window.reached, has_more, window.snapshot if has_more else None
 
 
 async def search(
@@ -407,6 +783,8 @@ async def search(
     query: str,
     *,
     limit: int = DEFAULT_SEARCH_LIMIT,
+    offset: int = 0,
+    snapshot: str | None = None,
     short_drama: bool = False,
 ) -> RequestSearchResults:
     """What a member sees when they type a title into the request box.
@@ -420,8 +798,9 @@ async def search(
     """
     text = " ".join((query or "").split())
     limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+    offset = max(0, min(offset, MAX_SEARCH_OFFSET))
     if not text:
-        return RequestSearchResults(query="")
+        return RequestSearchResults(query="", limit=limit)
 
     # --- DramaDex first, and usually last ---
     #
@@ -434,7 +813,9 @@ async def search(
     # they are what this screen did before an index existed, and mixing a real record with
     # search-engine guesses gives a member two cards for one show and no way to tell which is
     # the show.
-    dramadex_cards, reached = await _dramadex_search(session, text, limit)
+    dramadex_cards, reached, has_more, snapshot_id = await _dramadex_search(
+        session, text, limit, offset, snapshot
+    )
     if dramadex_cards:
         await _mark_in_library(session, dramadex_cards, sees_restricted=user.sees_restricted)
         await _mark_requested(session, user.id, dramadex_cards)
@@ -443,6 +824,10 @@ async def search(
             providers=["dramadex"],
             configured=True,
             results=dramadex_cards[:limit],
+            has_more=has_more,
+            offset=offset,
+            limit=limit,
+            snapshot=snapshot_id,
         )
 
     # Nothing else to ask.
@@ -462,6 +847,8 @@ async def search(
         providers=["dramadex"] if reached else [],
         configured=connected,
         results=[],
+        offset=offset,
+        limit=limit,
     )
 
 
@@ -949,6 +1336,7 @@ __all__ = [
     "DEFAULT_SEARCH_LIMIT",
     "MAX_OWN_REQUESTS",
     "MAX_SEARCH_LIMIT",
+    "MAX_SEARCH_OFFSET",
     "admin_request_out",
     "counts",
     "create",
