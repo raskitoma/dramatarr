@@ -41,6 +41,18 @@ class Settings(BaseSettings):
     max_run_seconds: int = 3600
     full_max_run_seconds: int = 21600
 
+    # Browser-backed fetching for hosts behind a Cloudflare challenge that plain
+    # httpx cannot pass (reelfren.net). Requests to `browser_fetch_hosts` go to
+    # the downloader service's internal `POST /api/fetch`, which fetches them
+    # from inside a real Chrome session. Empty URL = disabled: every host uses
+    # httpx, exactly as before. Hosts are exact names, comma-separated.
+    browser_fetch_url: str = ""
+    browser_fetch_key: str = ""
+    browser_fetch_hosts: str = "reelfren.net,www.reelfren.net"
+    # One browser request can include launching Chrome and clearing a
+    # challenge, and the endpoint serialises requests, so this is generous.
+    browser_fetch_timeout: float = 150.0
+
     # Raw response archive: how many historical payloads to keep per URL.
     archive_keep_versions: int = 1
 

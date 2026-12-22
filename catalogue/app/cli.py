@@ -197,7 +197,7 @@ def cmd_avatars(args: argparse.Namespace) -> int:
         print(f"\r  {phase}: {done}/{total}", end="", flush=True)
 
     with Fetcher(settings.user_agent, archive, limiters,
-                 RobotsCache(settings.user_agent)) as fetcher:
+                 RobotsCache(settings.user_agent), browser=None) as fetcher:
         with session_scope() as session:
             stats = fetch_avatars(
                 session, fetcher, settings.image_dir,
@@ -382,7 +382,8 @@ def cmd_posters(args: argparse.Namespace) -> int:
         print(f"\r  {phase}: {done}/{total}", end="", flush=True)
 
     with Fetcher(
-        settings.user_agent, archive, limiters, RobotsCache(settings.user_agent)
+        settings.user_agent, archive, limiters, RobotsCache(settings.user_agent),
+        browser=None,
     ) as fetcher:
         with session_scope() as session:
             stats = fetch_posters(

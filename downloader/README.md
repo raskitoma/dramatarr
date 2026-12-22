@@ -225,6 +225,24 @@ series total or the original source URL.
 | `DRAMADOWN_BACKEND` | `auto` | `auto` (native, falling back to yt-dlp), `native`, or `ytdlp`. |
 | `MAX_EPISODES` | `0` | Cap how many episodes are resolved. `0` means all — useful for testing a new site. |
 | `CHALLENGE_ATTEMPTS` | `3` | Navigation retries when the origin errors or the challenge sticks. |
+| `PAGE_FETCH_ALLOWED_HOSTS` | `reelfren.net,www.reelfren.net` | Exact hosts `POST /api/fetch` may fetch (comma list). |
+| `PAGE_FETCH_CHROME_USER_DATA_DIR` | `$CHROME_USER_DATA_DIR/pagefetch-profile` | Profile of the separate fetch browser. Must differ from `CHROME_USER_DATA_DIR`. |
+
+### Internal page fetch (`POST /api/fetch`, Dramatarr only)
+
+The catalogue service reads Cloudflare-challenged hosts (reelfren.net) through this
+endpoint. It requires `x-worker-key` (503 if `DRAMATARR_WORKER_KEY` is unset) and takes
+`{"url": "https://..."}`: https only, exact host allowlist, no credentials, default port,
+no private hosts (`DRAMADOWN_ALLOW_PRIVATE_HOSTS` is ignored), nothing under `/api/`.
+Redirects are followed hop by hop with the same rules (max 5). It answers
+`{status, finalUrl, headers, bodyBase64}` — an upstream 403/404 is a `200` carrying that
+status; endpoint errors are 400/401/413/429/502/504.
+
+It runs its **own** Chrome on its own profile (nested inside the mounted profile volume so
+`cf_clearance` survives restarts), clears the challenge once on the origin and then fetches
+every URL in-page with `fetch(..., {credentials: 'include', redirect: 'manual'})`, returning
+raw bytes. Requests are serialised (queue depth 32); the browser closes after 5 idle
+minutes and on SIGTERM. It never takes the extraction lock, so downloads are unaffected.
 
 ---
 

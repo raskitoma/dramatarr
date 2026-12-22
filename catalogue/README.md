@@ -279,6 +279,15 @@ body means "no results" on DramaBox and "you were blocked" on ReelShort.
 - **Back up `./data`** — response archive and images. On SQLite the database needs the
   `.backup` API or a WAL checkpoint, not a naive `cp` of a live file; on Postgres the
   database lives outside this directory entirely.
+- **Browser-backed fetching (reelfren.net).** Cloudflare challenges every plain HTTP
+  client there, so hosts listed in `DRAMADEX_BROWSER_FETCH_HOSTS` (default
+  `reelfren.net,www.reelfren.net`) are fetched through the downloader's internal
+  `POST /api/fetch` — a real Chrome session — when `DRAMADEX_BROWSER_FETCH_URL` is set
+  (compose sets `http://downloader:3000` and `DRAMADEX_BROWSER_FETCH_KEY` from
+  `DRAMATARR_WORKER_KEY`). Only the HTTP step changes: breaker, robots (robots.txt for
+  those hosts is read through the browser too), rate limits, classify and archive are the
+  same. Every other source stays on httpx; unset the URL to disable. Browser hosts get no
+  conditional requests (no 304s). See `app/fetch/browser.py`.
 - **No video URLs are ever stored.** The platforms hand us signed, expiring playback
   links in the same payload we parse; a database-wide audit (775 table/column/marker
   combinations) confirms none reach storage. This is load-bearing for the IMDb
