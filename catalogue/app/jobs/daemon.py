@@ -74,6 +74,12 @@ SCHEDULE: tuple[Scheduled, ...] = (
     # but `tick()` iterates SCHEDULE -- so no incremental is ever created and the
     # catalogue silently stays at whatever a manual run left behind.
     Scheduled("netshort", JobType.INCREMENTAL),
+    # Sitemap-driven like NetShort, and skips `known_ids`, so the nightly pass
+    # costs two sitemap reads plus whatever is new or stale. NOTE: reelfren.net
+    # challenges every non-browser client today, so until that changes these
+    # runs fail as challenged (by design -- see app/sources/reelfren.py). Disable
+    # the source in the console rather than deleting these lines.
+    Scheduled("reelygo", JobType.INCREMENTAL),
     # Weekly full passes, on separate days so two multi-hour crawls never share
     # a night. Tuesday, Thursday and Saturday are arbitrary but fixed -- what
     # matters is that they do not collide with each other or with the Monday
@@ -81,6 +87,8 @@ SCHEDULE: tuple[Scheduled, ...] = (
     Scheduled("reelshort", JobType.FULL_CATALOG, weekday=1),
     Scheduled("netshort", JobType.FULL_CATALOG, weekday=3),
     Scheduled("goodshort", JobType.FULL_CATALOG, weekday=5),
+    # Wednesday: the first free night. ~2,644 detail pages at 1 req/s.
+    Scheduled("reelygo", JobType.FULL_CATALOG, weekday=2),
     # Weekly, not daily: the roster is 229 curated pages that change slowly,
     # and it is the expensive job in this list. Monday.
     Scheduled("reelshort", JobType.ACTOR_ROSTER, weekday=0),
