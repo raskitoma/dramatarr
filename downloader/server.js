@@ -10,7 +10,6 @@ const { extractDramaVideoUris } = require('./src/extractor');
 const { downloadDramaEpisodes } = require('./src/downloader');
 const { validateWatchUrl } = require('./src/discovery');
 const { createProgressReporter } = require('./src/progress');
-const { createPageFetcher, validateFetchUrl, PageFetchError } = require('./src/pagefetch');
 
 const PORT = Number(process.env.PORT) || 3000;
 // Bind to loopback by default. Containers set HOST=0.0.0.0 explicitly, so a
@@ -352,48 +351,6 @@ async function handleAcquire(req, res) {
   }
 }
 
-/**
- * The catalogue's browser-backed fetcher. Its own browser and profile, created on
- * first use; never touches `extractionInFlight`, so downloads keep running.
- */
-let pageFetcher = null;
-function getPageFetcher() {
-  if (!pageFetcher) pageFetcher = createPageFetcher();
-  return pageFetcher;
-}
-/** Test hook: swap in a fetcher with a fake browser driver. */
-function setPageFetcher(fetcher) {
-  pageFetcher = fetcher;
-}
-
-/** POST /api/fetch  { url }  — internal, worker-key only. */
-async function handleFetch(req, res) {
-  let payload;
-  try { payload = await readJsonBody(req); } catch {
-    return sendJson(res, 400, { error: 'Invalid request body.' });
-  }
-  if (typeof payload.url !== 'string' || !payload.url) {
-    return sendJson(res, 400, { error: 'Missing url.' });
-  }
-  try { validateFetchUrl(payload.url); } catch (err) {
-    return sendJson(res, 400, { error: err.message });
-  }
-
-  // Stop queued work if the caller hangs up (its own timeout, a restart).
-  const controller = new AbortController();
-  res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-
-  try {
-    const result = await getPageFetcher().fetch(payload.url, { signal: controller.signal });
-    // An upstream 403/404 is a successful fetch: the status travels in the body.
-    sendJson(res, 200, result);
-  } catch (err) {
-    if (controller.signal.aborted || res.destroyed) return;
-    const status = err instanceof PageFetchError && err.status >= 400 && err.status < 600 ? err.status : 502;
-    sendJson(res, status, { error: err.message || 'Fetch failed.' });
-  }
-}
-
 async function handleDiscover(req, res) {
   let payload;
   try { payload = await readJsonBody(req); } catch { return sendJson(res,400,{error:'Invalid body'}); }
@@ -615,10 +572,6 @@ const server = http.createServer(async (req, res) => {
       if (!workerKey) return sendJson(res,503,{error:'Worker credential is not configured.'});
       return await handleDiscover(req,res);
     }
-    if (pathname === '/api/fetch' && req.method === 'POST') {
-      if (!workerKey) return sendJson(res, 503, { error: 'Worker credential is not configured.' });
-      return await handleFetch(req, res);
-    }
     if (pathname === '/api/acquire' && req.method === 'POST') {
       if (!workerKey) return sendJson(res, 503, { error: 'Worker credential is not configured.' });
       return await handleAcquire(req, res);
@@ -670,15 +623,6 @@ function start() {
     process.exit(1);
   }
 
-  // Close the fetch browser on shutdown so its profile is left unlocked.
-  for (const sig of ['SIGTERM', 'SIGINT']) {
-    process.once(sig, () => {
-      const done = () => process.exit(0);
-      setTimeout(done, 5000).unref();
-      Promise.resolve(pageFetcher?.close()).catch(() => {}).finally(done);
-    });
-  }
-
   server.listen(PORT, HOST, () => {
     const shown = HOST === '0.0.0.0' || HOST === '::' ? 'localhost' : HOST;
     console.log(`\n\x1b[32m🚀 DramaDown Server running at:\x1b[0m \x1b[1m\x1b[36mhttp://${shown}:${PORT}\x1b[0m`);
@@ -689,4 +633,4 @@ function start() {
 
 if (require.main === module) start();
 
-module.exports = { server, start, sessions, setPageFetcher };
+module.exports = { server, start, sessions };

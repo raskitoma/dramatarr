@@ -12,18 +12,13 @@ Site facts, measured 2026-12-22 from a real browser:
 
   * **Cloudflare challenges every plain HTTP client.** curl and httpx get HTTP
     403 with the "Just a moment..." interstitial on every reelfren.net URL,
-    from this network and others; only a real browser passed. That is
-    addressed one layer down, not here: with `DRAMADEX_BROWSER_FETCH_URL` set,
-    `Fetcher` sends reelfren.net requests (robots.txt included) to the
-    downloader's real Chrome session (`app/fetch/browser.py`, owner decision
-    2026-12-22). This module still knows nothing about browsers, and still
-    must not grow its own bypass. `classify` reports 403, and a 200 that is
-    really the interstitial, as `Verdict.CHALLENGE`, so a run the browser
-    could not get through shows up as challenged (and trips the breaker)
-    instead of parsing as an empty catalogue. `discover` raises
-    `SitemapUnavailable` when no sitemap could be read, so even an INCREMENTAL
-    run -- where zero refs is normally a legitimate "nothing new" -- fails
-    loudly rather than finishing green.
+    from this network and others; only a real browser passed. This module adds
+    NO bypass machinery, on purpose. `classify` reports 403, and a 200 that is
+    really the interstitial, as `Verdict.CHALLENGE`, so a blocked run shows up
+    as challenged (and trips the breaker) instead of parsing as an empty
+    catalogue. `discover` raises `SitemapUnavailable` when no sitemap could be
+    read, so even an INCREMENTAL run -- where zero refs is normally a legitimate
+    "nothing new" -- fails loudly rather than finishing green.
   * **`robots.txt` is `Allow: /` plus `Disallow: /api/`.** `/api/home` and
     `/api/explore` exist and would be convenient; they are out of bounds. Only
     the sitemaps and the detail pages are used.
@@ -137,8 +132,7 @@ def classify(doc: RawDoc) -> Verdict:
     """Status first, then the 200-that-is-really-a-challenge.
 
     Every reelfren.net response to a non-browser client measured so far is a
-    403 interstitial, so CHALLENGE is what a run without browser-backed
-    fetching gets -- and what a browser session that lost its clearance gets.
+    403 interstitial, so CHALLENGE is the expected verdict until that changes.
     """
     if doc.status == 404:
         return Verdict.NOT_FOUND
@@ -476,8 +470,7 @@ class ReelFrenProvider:
             verdicts = dict(getattr(ctx.fetcher, "verdicts", {}) or {})
             raise SitemapUnavailable(
                 f"sitemap index answered {getattr(index, 'verdict', 'not ok')} "
-                f"(verdicts: {verdicts}); reelfren.net challenges non-browser clients "
-                    f"(is DRAMADEX_BROWSER_FETCH_URL set and the downloader up?)"
+                f"(verdicts: {verdicts}); reelfren.net challenges non-browser clients"
             )
         children = list(
             dict.fromkeys(u for u in sitemap_locs(index.doc) if self._is_child_sitemap(u))
@@ -519,8 +512,7 @@ class ReelFrenProvider:
                 verdicts = dict(getattr(ctx.fetcher, "verdicts", {}) or {})
                 raise SitemapUnavailable(
                     f"{child} answered {getattr(result, 'verdict', 'not ok')} "
-                    f"(verdicts: {verdicts}); reelfren.net challenges non-browser clients "
-                    f"(is DRAMADEX_BROWSER_FETCH_URL set and the downloader up?)"
+                    f"(verdicts: {verdicts}); reelfren.net challenges non-browser clients"
                 )
             for record in self.parse_listing(result.doc):
                 if record.external_id in seen:

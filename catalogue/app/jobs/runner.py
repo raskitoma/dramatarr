@@ -318,8 +318,6 @@ def _dispatch(module, session, ctx, job_type: str, archive: Archive) -> dict:
             archive,
             RateLimiterRegistry(RateSpec(concurrency=4, min_interval=0.2)),
             RobotsCache(settings.user_agent),
-            # Images are plain CDN GETs; never spend the downloader's browser on them.
-            browser=None,
         ) as image_fetcher:
             stats = fetch_posters(
                 session,
@@ -338,8 +336,6 @@ def _dispatch(module, session, ctx, job_type: str, archive: Archive) -> dict:
             archive,
             RateLimiterRegistry(RateSpec(concurrency=4, min_interval=0.2)),
             RobotsCache(settings.user_agent),
-            # Images are plain CDN GETs; never spend the downloader's browser on them.
-            browser=None,
         ) as image_fetcher:
             stats = fetch_avatars(
                 session,

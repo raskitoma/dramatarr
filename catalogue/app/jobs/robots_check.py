@@ -32,32 +32,11 @@ log = logging.getLogger(__name__)
 from app.sources.registry import ADAPTERS as SOURCE_MODULES
 
 
-_FROM_SETTINGS: object = object()
-
-
 def robots_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/robots.txt"
 
 
-def fetch_robots(
-    url: str, user_agent: str, timeout: float = 20.0, browser=_FROM_SETTINGS
-) -> tuple[str | None, int]:
-    """Hosts configured for browser-backed fetching are read through the
-    downloader's browser: Cloudflare 403s plain httpx there, which would make
-    this check skip the source as "unreachable" every day."""
-    if browser is _FROM_SETTINGS:
-        from app.fetch.browser import transport_from_settings
-
-        browser = transport_from_settings()
-    if browser is not None and browser.handles(url):
-        try:
-            doc = browser.get(url)
-        except httpx.HTTPError as exc:
-            log.warning("robots fetch (browser) failed for %s: %s", url, exc)
-            return None, 0
-        if doc.status != 200:
-            return None, doc.status
-        return doc.text(), doc.status
+def fetch_robots(url: str, user_agent: str, timeout: float = 20.0) -> tuple[str | None, int]:
     try:
         response = httpx.get(
             url,

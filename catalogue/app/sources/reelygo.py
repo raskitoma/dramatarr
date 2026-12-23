@@ -8,14 +8,11 @@ Source contract and `registry.py` expect.
 
 What matters before running it, all measured 2026-12-22:
 
-  * **It needs browser-backed fetching.** reelfren.net answers every
-    non-browser client (curl, httpx) with a 403 Cloudflare "Just a moment..."
-    interstitial. That is addressed by `DRAMADEX_BROWSER_FETCH_URL`: `Fetcher`
-    routes reelfren.net (and its robots.txt) through the downloader's real
-    Chrome (`app/fetch/browser.py`). Without it -- or when the browser cannot
-    clear the challenge -- `classify` reports CHALLENGE, the breaker trips, and
-    `discover` raises `SitemapUnavailable`, so the run fails visibly as
-    challenged rather than succeeding with nothing.
+  * **It is blocked today.** reelfren.net answers every non-browser client
+    (curl, httpx) with a 403 Cloudflare "Just a moment..." interstitial. No
+    bypass is attempted. `classify` reports CHALLENGE, the breaker trips, and
+    `discover` raises `SitemapUnavailable`, so each scheduled run fails visibly
+    as challenged rather than succeeding with nothing.
   * **English only, by request.** `reelygo-en-*.xml` lists 2,644 titles;
     `reelygo-es-*.xml` (422) is not crawled. No published key links a title's
     English and Spanish pages, so `locale_key` is never set.
@@ -77,9 +74,8 @@ __all__ = [
 
 
 def preflight(ctx: Ctx) -> None:
-    """Nothing to establish: no buildId or token. The Cloudflare session lives
-    in the downloader's fetch browser (see `app/fetch/browser.py`), not here;
-    the adapter stays transport-agnostic."""
+    """Nothing to establish: no buildId, token or session. In particular no
+    cookie warm-up -- that would be the start of Cloudflare-bypass machinery."""
     return None
 
 

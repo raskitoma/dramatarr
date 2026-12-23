@@ -109,13 +109,6 @@ services:
       DRAMADEX_DATA_DIR: /data
       DRAMADEX_DB_URL: ${DRAMADEX_DB_URL:?preserve the production Postgres URL}
       DRAMADEX_API_KEY: ${DRAMADEX_API_KEY:?preserve the catalogue key}
-      # Browser-backed fetching for Cloudflare-challenged hosts (reelfren.net only, by
-      # default: DRAMADEX_BROWSER_FETCH_HOSTS). The downloader's POST /api/fetch runs them
-      # in its own Chrome on its own profile; every other source stays on plain httpx.
-      # Set here rather than in runtime/catalogue.env because it names this stack's
-      # service and reuses its internal worker key.
-      DRAMADEX_BROWSER_FETCH_URL: ${DRAMADEX_BROWSER_FETCH_URL-http://downloader:3000}
-      DRAMADEX_BROWSER_FETCH_KEY: ${DRAMATARR_WORKER_KEY:?set the internal worker key}
     volumes:
       - type: bind
         source: ${DRAMATARR_CATALOGUE_DATA_PATH:?preserve catalogue data and archives}

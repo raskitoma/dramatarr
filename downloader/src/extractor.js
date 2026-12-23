@@ -1221,9 +1221,6 @@ async function extractDramaVideoUris(url, options = {}) {
 
 module.exports = {
   extractDramaVideoUris,
-  // Shared with src/pagefetch.js, which runs its own browser on its own profile.
-  clearProfileLocks,
-  waitForChallenge,
   getBrowserCandidates,
   getChromeExecutablePath,
   cleanTitle,
