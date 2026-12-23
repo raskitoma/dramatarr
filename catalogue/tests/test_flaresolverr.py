@@ -168,8 +168,8 @@ class PlainSite:
 def route_module_get(monkeypatch, handler) -> None:
     """Point the module-level `httpx.get` (RobotsCache, robots_check) at a fake."""
 
-    def fake_get(url, *, timeout=None, follow_redirects=None, headers=None, **_):
-        request = httpx.Request("GET", url, headers=headers or {})
+    def fake_get(url, *, timeout=None, follow_redirects=None, headers=None, cookies=None, **_):
+        request = httpx.Request("GET", url, headers=headers or {}, cookies=cookies)
         return handler(request)
 
     monkeypatch.setattr(robots_mod.httpx, "get", fake_get)
@@ -755,3 +755,55 @@ def test_robots_protected_origin_fails_closed_on_503_and_timeout(monkeypatch):
     monkeypatch.setattr(httpx, "get", _raise_timeout)
     with pytest.raises(FlareSolverrError, match="timed out"):
         cache_to.can_fetch("https://reelfren.net/drama/reelygo/1")
+
+
+def test_fetcher_preserves_clearance_cookie_across_307_redirect(tmp_path):
+    def _fs_handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "status": "ok",
+                "message": "Challenge solved!",
+                "solution": {
+                    "userAgent": "FakeChrome/152",
+                    "cookies": [
+                        {"name": "cf_clearance", "value": "tok-redir", "domain": ".reelfren.net"}
+                    ],
+                },
+            },
+        )
+
+    seen_cookies = []
+
+    def _origin_handler(request):
+        seen_cookies.append((request.url.path, request.headers.get("cookie", "")))
+        if request.url.path == "/drama/reelygo/100":
+            return httpx.Response(307, headers={"Location": "/drama/reelygo/100-slug"})
+        return httpx.Response(200, text="<html>ok</html>")
+
+    solver = FlareSolverrClient(
+        "http://fs:8191/v1",
+        hosts={"reelfren.net"},
+        transport=httpx.MockTransport(_fs_handler),
+    )
+    fetcher = Fetcher(
+        archive=Archive(tmp_path / "archive"),
+        user_agent="DramadexBot/0.1",
+        clearance=solver,
+        obey_robots=False,
+    )
+    fetcher._client = httpx.Client(
+        transport=httpx.MockTransport(_origin_handler),
+        follow_redirects=True,
+        headers={"User-Agent": "DramadexBot/0.1"},
+    )
+    try:
+        res = fetcher.get("https://reelfren.net/drama/reelygo/100")
+        assert res.doc.status == 200
+        assert res.verdict == Verdict.OK
+        assert seen_cookies == [
+            ("/drama/reelygo/100", "cf_clearance=tok-redir"),
+            ("/drama/reelygo/100-slug", "cf_clearance=tok-redir"),
+        ]
+    finally:
+        fetcher.close()

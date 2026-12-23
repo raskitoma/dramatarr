@@ -217,16 +217,33 @@ class Fetcher:
         # Solved outside the limiter: a solve takes seconds of browser time
         # and must not hold the domain's only request slot meanwhile.
         cleared: Clearance = solver.clearance(url)
+        self._apply_clearance_cookies(cleared)
         with limiter:
-            resp = self._client.get(url, headers={**headers, **cleared.headers()})
+            resp = self._client.get(
+                url, headers={**headers, "User-Agent": cleared.user_agent}
+            )
         if refresh_budget[0] <= 0 or not is_cloudflare_challenge(
             resp.status_code, resp.headers, resp.content
         ):
             return resp
         refresh_budget[0] -= 1
         cleared = solver.clearance(url, stale=cleared)
+        self._apply_clearance_cookies(cleared)
         with limiter:
-            return self._client.get(url, headers={**headers, **cleared.headers()})
+            return self._client.get(
+                url, headers={**headers, "User-Agent": cleared.user_agent}
+            )
+
+    def _apply_clearance_cookies(self, cleared: Clearance) -> None:
+        """Install domain-scoped clearance cookies on the httpx Client jar.
+
+        Passing Cookie as a raw per-request header causes httpx to strip it
+        when following 301/302/307 redirects (e.g. ReelFren canonical slug
+        redirects). Storing them in the Client's cookie jar preserves them
+        across same-host redirects.
+        """
+        for name, value in cleared.cookies.items():
+            self._client.cookies.set(name, value, domain=cleared.host)
 
     def _record(self, verdict: Verdict) -> None:
         self.verdicts[str(verdict)] += 1

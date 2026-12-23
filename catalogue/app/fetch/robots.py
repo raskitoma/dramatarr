@@ -146,11 +146,21 @@ def fetch_with_clearance(
     is a 403, and a caller reading it as "no robots.txt" would crawl freely.
     """
     cleared = solver.clearance(url)
-    resp = httpx.get(url, timeout=timeout, follow_redirects=True, headers=cleared.headers())
+    resp = httpx.get(
+        url,
+        timeout=timeout,
+        follow_redirects=True,
+        headers={"User-Agent": cleared.user_agent},
+        cookies=dict(cleared.cookies),
+    )
     if is_cloudflare_challenge(resp.status_code, resp.headers, resp.content):
         cleared = solver.clearance(url, stale=cleared)
         resp = httpx.get(
-            url, timeout=timeout, follow_redirects=True, headers=cleared.headers()
+            url,
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": cleared.user_agent},
+            cookies=dict(cleared.cookies),
         )
         if is_cloudflare_challenge(resp.status_code, resp.headers, resp.content):
             raise ClearanceRejected(
