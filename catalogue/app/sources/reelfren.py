@@ -12,10 +12,15 @@ Site facts, measured 2026-12-22 from a real browser:
 
   * **Cloudflare challenges every plain HTTP client.** curl and httpx get HTTP
     403 with the "Just a moment..." interstitial on every reelfren.net URL,
-    from this network and others; only a real browser passed. This module adds
-    NO bypass machinery, on purpose. `classify` reports 403, and a 200 that is
-    really the interstitial, as `Verdict.CHALLENGE`, so a blocked run shows up
-    as challenged (and trips the breaker) instead of parsing as an empty
+    from this network and others; only a real browser passed. Adapters built
+    on this module therefore set `USES_FLARESOLVERR`: the Fetcher and
+    RobotsCache obtain a `cf_clearance` cookie from FlareSolverr (solved
+    against `/robots.txt`, never against XML) and replay it with the exact
+    User-Agent it was issued to -- see `app/fetch/flaresolverr.py`. Without
+    `DRAMADEX_FLARESOLVERR_URL` the run refuses to start. If clearance stops
+    working, `classify` still reports 403, and a 200 that is really the
+    interstitial, as `Verdict.CHALLENGE`, so a blocked run shows up as
+    challenged (and trips the breaker) instead of parsing as an empty
     catalogue. `discover` raises `SitemapUnavailable` when no sitemap could be
     read, so even an INCREMENTAL run -- where zero refs is normally a legitimate
     "nothing new" -- fails loudly rather than finishing green.
@@ -66,6 +71,7 @@ import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import ClassVar
 from urllib.parse import parse_qs, urlsplit
 
 from app.fetch.types import RawDoc, Verdict
@@ -76,6 +82,11 @@ log = logging.getLogger(__name__)
 BASE_URL = "https://reelfren.net"
 HOSTS = frozenset({"reelfren.net", "www.reelfren.net"})
 SITEMAP_INDEX = "/sitemap.xml"
+
+#: Every plain client is challenged by Cloudflare; clear through FlareSolverr.
+#: Scoped to the aggregator's own hosts, so poster CDNs are fetched plainly.
+USES_FLARESOLVERR = True
+FLARESOLVERR_HOSTS = HOSTS
 
 #: Robots-disallowed. `/api/` is the site's own JSON API.
 FORBIDDEN_PATHS = ("/api/",)
@@ -308,6 +319,8 @@ class ReelFrenProvider:
     key: str
     #: The one language catalogue this adapter ingests.
     lang: str = "en"
+    #: Every ReelFren namespace sits behind the same Cloudflare zone.
+    uses_flaresolverr: ClassVar[bool] = USES_FLARESOLVERR
 
     # -- urls --
 

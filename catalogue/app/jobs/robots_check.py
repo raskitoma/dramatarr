@@ -24,6 +24,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.fetch.flaresolverr import (
+    FlareSolverrClient,
+    FlareSolverrError,
+    for_source as flaresolverr_for,
+)
 from app.jobs import locks
 from app.models import Source
 
@@ -36,14 +41,25 @@ def robots_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/robots.txt"
 
 
-def fetch_robots(url: str, user_agent: str, timeout: float = 20.0) -> tuple[str | None, int]:
+def fetch_robots(
+    url: str,
+    user_agent: str,
+    timeout: float = 20.0,
+    *,
+    clearance: FlareSolverrClient | None = None,
+) -> tuple[str | None, int]:
     try:
-        response = httpx.get(
-            url,
-            headers={"User-Agent": user_agent},
-            timeout=timeout,
-            follow_redirects=True,
-        )
+        if clearance is not None and clearance.applies_to(url):
+            from app.fetch.robots import fetch_with_clearance
+
+            response = fetch_with_clearance(url, clearance, timeout=timeout)
+        else:
+            response = httpx.get(
+                url,
+                headers={"User-Agent": user_agent},
+                timeout=timeout,
+                follow_redirects=True,
+            )
     except httpx.HTTPError as exc:
         log.warning("robots fetch failed for %s: %s", url, exc)
         return None, 0
@@ -68,7 +84,30 @@ def check_source(session: Session, source: Source) -> dict:
         "action": "none",
     }
 
-    text, status = fetch_robots(robots_url(source.base_url), settings.user_agent)
+    module_name = SOURCE_MODULES.get(source.key)
+    module = importlib.import_module(module_name) if module_name else None
+
+    # A Cloudflare-protected source answers a plain client with a 403, which
+    # would read as "unreachable" forever. Its robots.txt is fetched through
+    # FlareSolverr instead; a missing URL or a failed solve skips THIS source
+    # and says why, rather than ending the check for every other one.
+    try:
+        clearance = flaresolverr_for(module) if module is not None else None
+    except FlareSolverrError as exc:
+        log.error("robots check for %s skipped: %s", source.key, exc)
+        report["action"] = f"skipped ({exc})"
+        return report
+    try:
+        text, status = fetch_robots(
+            robots_url(source.base_url), settings.user_agent, clearance=clearance
+        )
+    except FlareSolverrError as exc:
+        log.error("robots check for %s skipped: %s", source.key, exc)
+        report["action"] = f"skipped ({exc})"
+        return report
+    finally:
+        if clearance is not None:
+            clearance.close()
     report["status"] = status
     if text is None:
         # An unreachable robots.txt is not permission to crawl freely, but it is
@@ -82,10 +121,8 @@ def check_source(session: Session, source: Source) -> dict:
     report["first_seen"] = state.robots_sha256 is None
 
     parser = Protego.parse(text)
-    module_name = SOURCE_MODULES.get(source.key)
     paths = []
-    if module_name:
-        module = importlib.import_module(module_name)
+    if module is not None:
         paths = list(getattr(module, "CRAWL_PATHS", ()))
 
     for path in paths:

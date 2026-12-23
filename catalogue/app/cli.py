@@ -55,6 +55,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     from app.fetch.archive import Archive
     from app.fetch.breaker import CircuitBreaker
     from app.fetch.client import Fetcher
+    from app.fetch.flaresolverr import for_source as flaresolverr_for
     from app.fetch.ratelimit import RateLimiterRegistry
     from app.fetch.robots import RobotsCache
     from app.jobs.catalog import run_catalog_sync
@@ -64,7 +65,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
     module = importlib.import_module(SOURCES[args.source])
     archive = Archive(settings.archive_dir, settings.archive_keep_versions)
     limiters = RateLimiterRegistry(module.RATE)
-    robots = RobotsCache(settings.user_agent)
+    clearance = flaresolverr_for(module)
+    robots = RobotsCache(settings.user_agent, clearance=clearance)
     breaker = CircuitBreaker(module.KEY)
 
     max_items = args.limit if args.limit is not None else settings.max_items
@@ -74,7 +76,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         cap = total or "?"
         print(f"\r  {phase or 'working'}: {done}/{cap}", end="", flush=True)
 
-    with Fetcher(settings.user_agent, archive, limiters, robots, breaker) as fetcher:
+    with Fetcher(
+        settings.user_agent, archive, limiters, robots, breaker, clearance=clearance
+    ) as fetcher:
         ctx = RunContext(
             fetcher=fetcher, max_items=max_items, watermark=args.since, on_progress=show
         )
@@ -118,6 +122,7 @@ def cmd_roster(args: argparse.Namespace) -> int:
     from app.db import session_scope
     from app.fetch.archive import Archive
     from app.fetch.client import Fetcher
+    from app.fetch.flaresolverr import for_source as flaresolverr_for
     from app.fetch.ratelimit import RateLimiterRegistry
     from app.fetch.robots import RobotsCache
     from app.jobs.actor_roster import run_actor_roster
@@ -129,9 +134,10 @@ def cmd_roster(args: argparse.Namespace) -> int:
     def show(done, total, phase):
         print(f"\r  {phase}: {done}/{total}", end="", flush=True)
 
+    clearance = flaresolverr_for(module)
     with Fetcher(
         settings.user_agent, archive, RateLimiterRegistry(module.RATE),
-        RobotsCache(settings.user_agent),
+        RobotsCache(settings.user_agent, clearance=clearance), clearance=clearance,
     ) as fetcher:
         ctx = RunContext(fetcher=fetcher, on_progress=show)
         with session_scope() as session:
@@ -269,6 +275,7 @@ def cmd_facts(args: argparse.Namespace) -> int:
     from app.fetch.archive import Archive
     from app.fetch.breaker import CircuitBreaker
     from app.fetch.client import Fetcher
+    from app.fetch.flaresolverr import for_source as flaresolverr_for
     from app.fetch.ratelimit import RateLimiterRegistry
     from app.fetch.robots import RobotsCache
     from app.jobs.context import RunContext
@@ -280,9 +287,11 @@ def cmd_facts(args: argparse.Namespace) -> int:
     def show(done, total, phase):
         print(f"\r  {phase or 'facts'}: {done}/{total or '?'}", end="", flush=True)
 
+    clearance = flaresolverr_for(module)
     with Fetcher(
         settings.user_agent, archive, RateLimiterRegistry(module.RATE),
-        RobotsCache(settings.user_agent), CircuitBreaker(module.KEY),
+        RobotsCache(settings.user_agent, clearance=clearance), CircuitBreaker(module.KEY),
+        clearance=clearance,
     ) as fetcher:
         ctx = RunContext(fetcher=fetcher, on_progress=show)
         with session_scope() as session:

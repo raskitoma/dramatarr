@@ -59,6 +59,14 @@ class Settings(BaseSettings):
     # scheduled run should start doing because a container restarted.
     dedup_apply: bool = False
 
+    # FlareSolverr endpoint (e.g. http://flaresolverr:8191/v1) for sources that
+    # set USES_FLARESOLVERR -- today only the ReelFren-hosted ones. Empty is
+    # fine for every other source; an opted-in source refuses to run without
+    # it rather than crawling into a wall of Cloudflare challenges.
+    flaresolverr_url: str = ""
+    # FlareSolverr's own per-solve budget (its `maxTimeout`), in milliseconds.
+    flaresolverr_timeout_ms: int = 60000
+
     @property
     def backup_dir(self) -> Path:
         return self.data_dir / "backups"

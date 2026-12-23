@@ -8,11 +8,12 @@ Source contract and `registry.py` expect.
 
 What matters before running it, all measured 2026-12-22:
 
-  * **It is blocked today.** reelfren.net answers every non-browser client
-    (curl, httpx) with a 403 Cloudflare "Just a moment..." interstitial. No
-    bypass is attempted. `classify` reports CHALLENGE, the breaker trips, and
-    `discover` raises `SitemapUnavailable`, so each scheduled run fails visibly
-    as challenged rather than succeeding with nothing.
+  * **It needs FlareSolverr.** reelfren.net answers every non-browser client
+    (curl, httpx) with a 403 Cloudflare "Just a moment..." interstitial, so
+    this source sets `USES_FLARESOLVERR` and will not run without
+    `DRAMADEX_FLARESOLVERR_URL`. If clearance fails, `classify` reports
+    CHALLENGE, the breaker trips, and `discover` raises `SitemapUnavailable`,
+    so a run fails visibly as challenged rather than succeeding with nothing.
   * **English only, by request.** `reelygo-en-*.xml` lists 2,644 titles;
     `reelygo-es-*.xml` (422) is not crawled. No published key links a title's
     English and Spanish pages, so `locale_key` is never set.
@@ -49,6 +50,10 @@ WATCH_URL_TEMPLATE = PROVIDER.watch_url_template
 #: host that already treats automated clients as suspect.
 RATE = RateSpec(concurrency=1, min_interval=1.0)
 
+#: Cloudflare-protected: the runner clears reelfren.net through FlareSolverr.
+USES_FLARESOLVERR = PROVIDER.uses_flaresolverr
+FLARESOLVERR_HOSTS = reelfren.FLARESOLVERR_HOSTS
+
 FORBIDDEN_PATHS = reelfren.FORBIDDEN_PATHS
 #: Representative paths this adapter requests, for robots_check.
 CRAWL_PATHS = PROVIDER.crawl_paths
@@ -65,8 +70,8 @@ fetch_detail = PROVIDER.fetch_detail
 detail_url = PROVIDER.detail_url
 
 __all__ = [
-    "BASE_URL", "CRAWL_PATHS", "FORBIDDEN_PATHS", "KEY", "KIND", "NoStructuredData",
-    "PROVIDER", "RATE", "STUDIO_NAME", "SitemapUnavailable", "WATCH_URL_TEMPLATE",
+    "BASE_URL", "CRAWL_PATHS", "FLARESOLVERR_HOSTS", "FORBIDDEN_PATHS", "KEY", "KIND", "NoStructuredData",
+    "PROVIDER", "RATE", "STUDIO_NAME", "SitemapUnavailable", "USES_FLARESOLVERR", "WATCH_URL_TEMPLATE",
     "classify", "decode_poster", "detail_url", "discover", "external_id_from_url",
     "fetch_detail", "is_detail_url", "is_listing_url", "parse_detail", "parse_listing",
     "preflight", "roster",
@@ -74,8 +79,9 @@ __all__ = [
 
 
 def preflight(ctx: Ctx) -> None:
-    """Nothing to establish: no buildId, token or session. In particular no
-    cookie warm-up -- that would be the start of Cloudflare-bypass machinery."""
+    """Nothing to establish: no buildId, token or session. Cloudflare
+    clearance is the fetch layer's job (`USES_FLARESOLVERR`), solved lazily on
+    the first request, not warmed up here."""
     return None
 
 
