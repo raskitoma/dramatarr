@@ -155,6 +155,20 @@ class Source(Protocol):
         """Optional actor roster enumeration."""
 
 
+#: Adapter modules may set `USES_FLARESOLVERR = True` (and optionally
+#: `FLARESOLVERR_HOSTS`, the hosts to clear) when every plain HTTP client is
+#: answered with a Cloudflare challenge. The runner and CLI then route that
+#: source's Fetcher and RobotsCache through `app.fetch.flaresolverr`. It is not
+#: on the `Source` protocol because it is optional: absent means False, and a
+#: source without it never touches FlareSolverr.
+USES_FLARESOLVERR = False
+
+
+def uses_flaresolverr(source: object) -> bool:
+    """Whether an adapter module (or provider object) opted into FlareSolverr."""
+    return bool(getattr(source, "USES_FLARESOLVERR", USES_FLARESOLVERR))
+
+
 def watch_url(template: str, external_id: str) -> str:
     """Render the durable watch URL.
 

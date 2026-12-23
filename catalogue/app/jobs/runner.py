@@ -23,6 +23,7 @@ from app.db import session_scope
 from app.fetch.archive import Archive
 from app.fetch.breaker import BreakerOpen, CircuitBreaker
 from app.fetch.client import Fetcher
+from app.fetch.flaresolverr import for_source as flaresolverr_for
 from app.fetch.ratelimit import RateLimiterRegistry
 from app.fetch.types import RateSpec
 from app.fetch.robots import RobotsCache
@@ -160,6 +161,14 @@ def run_job(run_id: int) -> int:
                 done, total, phase
             )
 
+            # Cloudflare-protected sources clear through FlareSolverr; this
+            # raises, naming DRAMADEX_FLARESOLVERR_URL, before any request if
+            # one opted in without it. None for every other source -- and for
+            # jobs that never crawl through this Fetcher (reparse reads only
+            # the archive, so it must not need FlareSolverr to run).
+            clearance = (
+                flaresolverr_for(module) if job_type in _CRAWLING_JOBS else None
+            )
             with Fetcher(
                 settings.user_agent,
                 archive,
@@ -168,8 +177,9 @@ def run_job(run_id: int) -> int:
                 # keeps the runner generic rather than making every enricher
                 # invent a pacing figure it never uses.
                 RateLimiterRegistry(getattr(module, "RATE", RateSpec())),
-                RobotsCache(settings.user_agent),
+                RobotsCache(settings.user_agent, clearance=clearance),
                 breaker,
+                clearance=clearance,
             ) as fetcher:
                 ctx.fetcher = fetcher
                 stats = _dispatch(module, session, ctx, job_type, archive)
@@ -247,6 +257,15 @@ def run_job(run_id: int) -> int:
                 locks.release(session, source_id, pid)
 
     return 0 if state is RunState.SUCCEEDED else 1
+
+
+#: Job types that send requests to the source through the run's Fetcher.
+_CRAWLING_JOBS = frozenset({
+    JobType.FULL_CATALOG,
+    JobType.INCREMENTAL,
+    JobType.ACTOR_ROSTER,
+    JobType.PERSON_FACTS,
+})
 
 
 def _max_items_for(job_type: str) -> int:
