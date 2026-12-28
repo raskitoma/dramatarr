@@ -1,3 +1,5 @@
+import { Reporter } from '@/components/Reporter'
+import { AdminReportsPage } from '@/pages/admin/AdminReportsPage'
 /** Routing table and the chrome every page sits inside.
  *
  * Two rules shape this file. First, nothing renders until the session question is answered —
@@ -32,6 +34,8 @@ import { SeriesPage } from '@/pages/SeriesPage'
 
 const PersonPage = lazy(async () => ({ default: (await import('@/pages/PersonPage')).PersonPage }))
 const WatchPage = lazy(async () => ({ default: (await import('@/pages/WatchPage')).WatchPage }))
+
+const AdminAcquirePage = lazy(async () => ({ default: (await import('@/pages/admin/AdminAcquirePage')).AdminAcquirePage }))
 
 const AdminDashboardPage = lazy(async () => ({
   default: (await import('@/pages/admin/AdminDashboardPage')).AdminDashboardPage,
@@ -215,6 +219,8 @@ function Routes() {
           <AdminDashboardPage />
         </AdminPage>
       </Route>
+      <Route path="/admin/acquire"><AdminPage><AdminAcquirePage /></AdminPage></Route>
+      <Route path="/admin/reports"><AdminPage><AdminReportsPage /></AdminPage></Route>
       <Route path="/admin/queue">
         <AdminPage>
           <AdminQueuePage />
@@ -269,10 +275,13 @@ function Routes() {
 
 export function App() {
   return (
-    <ErrorBoundary>
-      <ToastProvider>
-        <Routes />
-      </ToastProvider>
-    </ErrorBoundary>
+    <>
+      <ErrorBoundary>
+        <ToastProvider>
+          <Routes />
+        </ToastProvider>
+      </ErrorBoundary>
+      <Reporter />
+    </>
   )
 }

@@ -36,7 +36,7 @@ def alembic_config() -> Config:
     config = Config(str(ALEMBIC_INI)) if ALEMBIC_INI.is_file() else Config()
     # Absolute paths and an explicit URL: the process may not be running from the backend dir.
     config.set_main_option("script_location", str(ALEMBIC_DIR))
-    config.set_main_option("sqlalchemy.url", get_settings().database_url)
+    config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
     # env.py's fileConfig() would tear down the handlers uvicorn just installed.
     config.attributes["configure_logger"] = False
     return config

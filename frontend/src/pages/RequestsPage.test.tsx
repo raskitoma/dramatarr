@@ -49,6 +49,7 @@ vi.mock('@/api/client', async () => {
 })
 
 const { RequestsPage } = await import('./RequestsPage')
+const { ApiRequestError } = await import('@/api/client')
 
 function candidate(overrides: Partial<RequestCandidate> = {}): RequestCandidate {
   return {
@@ -70,8 +71,49 @@ function candidate(overrides: Partial<RequestCandidate> = {}): RequestCandidate 
   }
 }
 
-function results(rows: RequestCandidate[]): RequestSearchResults {
-  return { query: 'ruta', providers: ['tmdb'], configured: true, results: rows }
+function results(
+  rows: RequestCandidate[],
+  page: Partial<RequestSearchResults> = {},
+): RequestSearchResults {
+  return {
+    query: 'ruta',
+    providers: ['dramadex'],
+    configured: true,
+    results: rows,
+    hasMore: false,
+    offset: 0,
+    limit: 10,
+    ...page,
+  }
+}
+
+/** `count` distinct cards, numbered from `from`. */
+function cards(from: number, count: number): RequestCandidate[] {
+  return Array.from({ length: count }, (_, i) =>
+    candidate({
+      key: `dramadex:${from + i}`,
+      title: `Serie ${from + i}`,
+      ids: {},
+      sourceUrl: null,
+    }),
+  )
+}
+
+/** Answers the search by `offset`, the way the server pages it. */
+function servePages(
+  answer: (offset: number) => RequestSearchResults | Promise<RequestSearchResults>,
+): void {
+  get.mockImplementation((path: string, query?: Record<string, unknown>) => {
+    if (path === '/requests/search') return Promise.resolve(answer(Number(query?.offset ?? 0)))
+    if (path === '/requests') return Promise.resolve([])
+    return Promise.reject(new Error(`unexpected GET ${path}`))
+  })
+}
+
+function searchCalls(): Record<string, unknown>[] {
+  return get.mock.calls
+    .filter(([path]) => path === '/requests/search')
+    .map(([, query]) => query as Record<string, unknown>)
 }
 
 const MY_REQUEST: SeriesRequest = {
@@ -222,7 +264,7 @@ describe('RequestsPage', () => {
   })
 
   it('still lets a member ask by name when the search finds nothing', async () => {
-    serve({ query: 'nada', providers: [], configured: false, results: [] })
+    serve({ ...results([]), query: 'nada', providers: [], configured: false })
     renderPage(<RequestsPage />)
     await search('una serie que nadie tiene')
 
@@ -234,6 +276,189 @@ describe('RequestsPage', () => {
     await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
     const [, body] = post.mock.calls[0] as [string, Record<string, unknown>]
     expect(body.title).toBe('una serie que nadie tiene')
+  })
+
+  describe('load more', () => {
+    const PAGE_ONE = cards(1, 10)
+    const PAGE_TWO = cards(11, 4)
+
+    it('shows ten results and appends the next page under them', async () => {
+      servePages((offset) =>
+        offset === 0
+          ? results(PAGE_ONE, { hasMore: true })
+          : results(PAGE_TWO, { offset, hasMore: false }),
+      )
+      renderPage(<RequestsPage />)
+      await search('serie')
+
+      await cardHeading('Serie 1')
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10)
+      expect(searchCalls()[0]).toMatchObject({ q: 'serie', limit: 10, offset: 0 })
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+
+      await cardHeading('Serie 14')
+      const titles = screen.getAllByRole('heading', { level: 3 }).map((h) => h.textContent)
+      // Appended in the server's order, after the first page, nothing repeated.
+      expect(titles).toEqual([...PAGE_ONE, ...PAGE_TWO].map((c) => c.title))
+      expect(searchCalls()[1]).toMatchObject({ q: 'serie', limit: 10, offset: 10 })
+      // The last page said there is nothing after it.
+      expect(screen.queryByRole('button', { name: 'Cargar más' })).toBeNull()
+    })
+
+    it('offers no button when the first page is the only one', async () => {
+      servePages(() => results(PAGE_ONE, { hasMore: false }))
+      renderPage(<RequestsPage />)
+      await search('serie')
+
+      await cardHeading('Serie 1')
+      expect(screen.queryByRole('button', { name: 'Cargar más' })).toBeNull()
+    })
+
+    it('says it is loading while the next page is on its way', async () => {
+      let release: (page: RequestSearchResults) => void = () => {}
+      servePages((offset) =>
+        offset === 0
+          ? results(PAGE_ONE, { hasMore: true })
+          : new Promise<RequestSearchResults>((resolve) => {
+              release = resolve
+            }),
+      )
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      const busy = await waitFor(() => screen.getByRole('button', { name: 'Cargando…' }))
+      expect(busy.getAttribute('aria-busy')).toBe('true')
+      // The first page stays where it was while the second loads.
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10)
+
+      release(results(PAGE_TWO, { offset: 10 }))
+      await cardHeading('Serie 11')
+    })
+
+    it('keeps the first page on screen when the second fails, and retries it', async () => {
+      let failNext = true
+      servePages((offset) => {
+        if (offset === 0) return results(PAGE_ONE, { hasMore: true })
+        if (failNext) return Promise.reject(new Error('boom'))
+        return results(PAGE_TWO, { offset })
+      })
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+
+      const alert = await waitFor(() => screen.getByRole('alert'))
+      expect(alert.textContent).toMatch(/no pudimos cargar más resultados/i)
+      // Everything already loaded is still there, and the page did not swap for an error state.
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10)
+
+      failNext = false
+      fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+
+      await cardHeading('Serie 14')
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(14)
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+
+    it('sends page one\'s snapshot back with every later page', async () => {
+      servePages((offset) =>
+        offset === 0
+          ? results(PAGE_ONE, { hasMore: true, snapshot: 'snap-1' })
+          : offset === 10
+            ? results(cards(11, 10), { offset, hasMore: true, snapshot: 'snap-1' })
+            : results(cards(21, 2), { offset }),
+      )
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+      expect(searchCalls()[0]?.snapshot).toBeUndefined()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      await cardHeading('Serie 20')
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      await cardHeading('Serie 22')
+      expect(searchCalls()[1]).toMatchObject({ offset: 10, snapshot: 'snap-1' })
+      expect(searchCalls()[2]).toMatchObject({ offset: 20, snapshot: 'snap-1' })
+    })
+
+    it('starts over from page one when the snapshot has expired', async () => {
+      let generation = 1
+      servePages((offset) => {
+        if (offset === 0) {
+          return results(cards(generation === 1 ? 1 : 101, 10), {
+            hasMore: true,
+            snapshot: `snap-${generation}`,
+          })
+        }
+        if (generation === 1) {
+          return Promise.reject(
+            new ApiRequestError(409, {
+              code: 'REQUEST_SEARCH_EXPIRED',
+              message: 'expired',
+              details: {},
+            }),
+          )
+        }
+        return results(cards(111, 3), { offset })
+      })
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      const alert = await waitFor(() => screen.getByRole('alert'))
+      expect(alert.textContent).toMatch(/estos resultados ya vencieron/i)
+      // Not the plain retry: asking again for that page would fail the same way.
+      expect(screen.queryByRole('button', { name: 'Reintentar' })).toBeNull()
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10)
+
+      generation = 2
+      const before = searchCalls().length
+      fireEvent.click(screen.getByRole('button', { name: 'Buscar de nuevo' }))
+
+      // Back to one fresh page — not page one plus a page cut from another ranking.
+      await cardHeading('Serie 101')
+      expect(searchCalls().slice(before)).toEqual([
+        expect.objectContaining({ q: 'serie', offset: 0, snapshot: undefined }),
+      ])
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10)
+      expect(screen.queryByRole('alert')).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      await cardHeading('Serie 113')
+      expect(searchCalls().at(-1)).toMatchObject({ offset: 10, snapshot: 'snap-2' })
+    })
+
+    it('starts again from the first page when the query changes', async () => {
+      servePages((offset) =>
+        offset === 0
+          ? results(PAGE_ONE, { hasMore: true })
+          : results(PAGE_TWO, { offset }),
+      )
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+      fireEvent.click(screen.getByRole('button', { name: 'Cargar más' }))
+      await cardHeading('Serie 14')
+
+      await search('otra serie')
+      await waitFor(() =>
+        expect(searchCalls().at(-1)).toMatchObject({ q: 'otra serie', offset: 0 }),
+      )
+      await waitFor(() => expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(10))
+    })
+
+    it('keeps asking by name available while results are paged', async () => {
+      servePages(() => results(PAGE_ONE, { hasMore: true }))
+      renderPage(<RequestsPage />)
+      await search('serie')
+      await cardHeading('Serie 1')
+      expect(screen.getByRole('button', { name: /pedir por título/i })).toBeTruthy()
+    })
   })
 
   it('shows the admin reply on a declined request rather than just a colour', async () => {

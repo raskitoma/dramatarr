@@ -1,7 +1,13 @@
-"""Database engine, session factory and SQLite tuning."""
+"""Database engine, session factory and dialect-aware tuning.
+
+Supports both SQLite (aiosqlite) and Postgres (asyncpg) through URL normalization
+at engine creation time. Dialect-specific configuration (PRAGMAs, pool sizing) is
+gated by the URL helpers rather than by string prefix checks at each call site.
+"""
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -18,6 +24,50 @@ from app.models.base import Base
 
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
+
+# --- URL helpers --------------------------------------------------------------------------
+
+_PG_SCHEME_RE = re.compile(r"^postgres(?:ql)?(?:\+\w+)?://")
+
+
+def is_sqlite_url(url: str) -> bool:
+    return url.startswith("sqlite")
+
+
+def is_postgres_url(url: str) -> bool:
+    return bool(_PG_SCHEME_RE.match(url))
+
+
+def normalize_async_database_url(url: str) -> str:
+    """Normalize to the async driver: ``postgresql+asyncpg://`` or ``sqlite+aiosqlite://``."""
+    if is_postgres_url(url):
+        return _PG_SCHEME_RE.sub("postgresql+asyncpg://", url, count=1)
+    if url.startswith("sqlite://") and "+aiosqlite" not in url:
+        return url.replace("sqlite://", "sqlite+aiosqlite://", 1)
+    return url
+
+
+def normalize_sync_database_url(url: str) -> str:
+    """Normalize to the sync driver: ``postgresql+psycopg://`` or plain ``sqlite://``."""
+    if is_postgres_url(url):
+        return _PG_SCHEME_RE.sub("postgresql+psycopg://", url, count=1)
+    if "+aiosqlite" in url:
+        return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
+    return url
+
+
+def describe_database(url: str | None = None) -> str:
+    """Human-readable engine description with the password redacted."""
+    if url is None:
+        url = get_settings().database_url
+    scheme, _, rest = url.partition("://")
+    scheme = re.sub(r"\+\w+", "", scheme)
+    if "@" in rest:
+        rest = rest.rsplit("@", 1)[-1]
+    return f"{scheme} -> {rest}"
+
+
+# --- Engine & session ---------------------------------------------------------------------
 
 
 def _tune_sqlite(dbapi_connection: Any, _record: Any) -> None:
@@ -37,15 +87,18 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         settings = get_settings()
-        is_sqlite = settings.database_url.startswith("sqlite")
-        _engine = create_async_engine(
-            settings.database_url,
-            echo=False,
-            future=True,
-            pool_pre_ping=True,
-            connect_args={"timeout": 30} if is_sqlite else {},
-        )
-        if is_sqlite:
+        url = normalize_async_database_url(settings.database_url)
+        sqlite = is_sqlite_url(url)
+
+        kwargs: dict[str, Any] = dict(echo=False, future=True, pool_pre_ping=True)
+        if sqlite:
+            kwargs["connect_args"] = {"timeout": 30}
+        else:
+            kwargs["pool_size"] = 10
+            kwargs["max_overflow"] = 20
+
+        _engine = create_async_engine(url, **kwargs)
+        if sqlite:
             event.listens_for(_engine.sync_engine, "connect")(_tune_sqlite)
     return _engine
 

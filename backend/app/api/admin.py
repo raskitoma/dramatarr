@@ -64,7 +64,6 @@ from app.schemas.library import DramadexStatus
 from app.schemas.requests import (
     AdminSeriesRequestOut,
     RequestCounts,
-    RequestFolderOut,
     RequestPatchIn,
     RequestStatusName,
 )
@@ -404,6 +403,23 @@ async def retry_job(job_id: str, session: SessionDep, admin: AdminUser) -> JobOu
     job = await _get_job(session, job_id)
     if job.status not in {JobStatus.FAILED, JobStatus.CANCELED}:
         raise Conflict("JOB_NOT_RETRYABLE", "Only a failed or canceled job can be retried")
+
+    if job.type == JobType.FIND_SOURCE or (
+        job.type == JobType.DOWNLOAD_SERIES and job.payload.get("requestId")
+    ):
+        from app.services.request_acquisition import latest_job
+
+        request_id = job.payload.get("requestId")
+        current = await latest_job(session, request_id) if request_id else None
+        request = await session.get(SeriesRequest, request_id) if request_id else None
+        if request is None or request.status != RequestStatus.APPROVED:
+            raise Conflict("JOB_NOT_RETRYABLE", "The request is no longer approved")
+        if current is None or current.id != job.id:
+            raise Conflict("JOB_NOT_RETRYABLE", "A newer acquisition already exists")
+        job.payload = {
+            **{k: v for k, v in job.payload.items() if k not in {"searchErrors", "candidates"}},
+            "acquisition": {"stage": "searching" if job.type == JobType.FIND_SOURCE else "queued"},
+        }
 
     job.status = JobStatus.QUEUED
     job.attempts = 0
@@ -843,22 +859,6 @@ async def patch_request(
     """Answer one: change its status, leave the requester a note, or tie it to the series it
     became. Any subset — an admin who only wants to say "working on it" sends only a status."""
     return await requests_service.update(session, admin, request_id, body)
-
-
-@router.post("/requests/{request_id}/folder", response_model=RequestFolderOut)
-async def prepare_request_folder(session: SessionDep, request_id: str) -> RequestFolderOut:
-    """Create the destination directory for a request, named the way the scanner reads it.
-
-    This is the one wishlist route that touches the library mount, and all it does is `mkdir`.
-    Its value is that the folder is named canonically *before* anything lands in it: a scan of
-    `Fruit Dimension Orange Light Redemption (2025)` produces a series with that title and that
-    year, so there is nothing to correct in the editor and nothing for the renamer to fix
-    afterwards. A folder typed by hand almost never round-trips that cleanly.
-
-    Idempotent — running it twice reports the directory rather than failing.
-    """
-    path, created = await requests_service.prepare_folder(session, request_id)
-    return RequestFolderOut(path=path, created=created)
 
 
 @router.delete("/requests/{request_id}", response_model=Ok)

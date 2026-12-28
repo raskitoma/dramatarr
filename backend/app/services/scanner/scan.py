@@ -435,7 +435,9 @@ async def scan_library(
 
     # Written only after the sweep committed, so a scan that died half way leaves the old
     # mtimes in place and the next one re-examines rather than trusting a partial pass.
-    await _remember_dir_mtimes(session, walk.dir_mtimes, replace_all=unchanged is None)
+    await _remember_dir_mtimes(
+        session, walk.dir_mtimes, replace_all=unchanged is None, scope_prefix=prefix
+    )
     await session.commit()
 
     if walk.skipped_dirs:
@@ -452,14 +454,16 @@ async def _known_dir_mtimes(session: AsyncSession) -> dict[str, float]:
 
 
 async def _remember_dir_mtimes(
-    session: AsyncSession, mtimes: dict[str, float], *, replace_all: bool
+    session: AsyncSession,
+    mtimes: dict[str, float],
+    *,
+    replace_all: bool,
+    scope_prefix: str = "",
 ) -> None:
     """Record what each directory looked like, for the next scan to compare against.
 
-    `replace_all` on a complete scan: that pass looked at everything under `start`, so rows for
-    directories it did not see are stale and would otherwise keep a deleted folder alive in the
-    table for ever. An incremental pass only merges, because it deliberately did not look
-    everywhere.
+    Complete scans prune missing directories within `scope_prefix`, which is empty for a
+    full library scan. Incremental scans only merge.
     """
     now = utcnow()
     existing = {
@@ -476,6 +480,10 @@ async def _remember_dir_mtimes(
 
     if replace_all:
         for rel_path, row in existing.items():
+            if scope_prefix and rel_path != scope_prefix and not rel_path.startswith(
+                f"{scope_prefix}/"
+            ):
+                continue
             if rel_path not in mtimes:
                 await session.delete(row)
 

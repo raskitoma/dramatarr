@@ -97,6 +97,34 @@
   padding: 0;
 }
 
+/* "Load more" sits centred under the grid, so it reads as the end of this page of results
+   rather than as an action on the last card. */
+.loadMore {
+  display: flex;
+  justify-content: center;
+  padding-block: var(--space-2);
+}
+
+.loadMore button {
+  min-width: 12rem;
+}
+
+/* The earlier pages stay on screen above this; it only explains why no more arrived. */
+.loadMoreError {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
 .card {
   display: flex;
   flex-direction: column;

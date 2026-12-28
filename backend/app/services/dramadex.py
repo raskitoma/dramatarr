@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import AppError
 from app.services.settings import SettingsService
+from app.services.synopsis import clean_synopsis
 
 log = logging.getLogger(__name__)
 
@@ -81,8 +82,12 @@ def normalize_title(value: str) -> str:
     different shows are called `Fated to My {Forbidden Alpha | Swapped Alpha | …}`; a
     similarity threshold loose enough to help would confidently pick the wrong sibling.
     """
-    folded = unicodedata.normalize("NFKC", value or "").casefold()
-    return re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    # Keep this rule identical to catalogue/app/normalize.py. Non-ASCII titles must not
+    # collapse to the same empty key; punctuation and accent handling are also significant.
+    decomposed = unicodedata.normalize("NFKD", value or "")
+    stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
+    cleaned = re.sub(r"[^\w\s]", " ", stripped.lower(), flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 # --- Wire types -------------------------------------------------------------------------
@@ -300,7 +305,7 @@ def _title(raw: Any) -> DramadexTitle | None:
         Edition(
             lang=str(e.get("lang") or "").strip(),
             title=str(e.get("title") or "").strip(),
-            synopsis=(str(e.get("synopsis")).strip() or None) if e.get("synopsis") else None,
+            synopsis=clean_synopsis(e.get("synopsis")),
             watch_url=(str(e.get("watch_url")).strip() or None) if e.get("watch_url") else None,
             is_primary=bool(e.get("is_primary")),
             source=str(e.get("source") or "").strip(),
@@ -321,7 +326,7 @@ def _title(raw: Any) -> DramadexTitle | None:
         else None,
         poster_url=(str(raw.get("poster_url")).strip() or None) if raw.get("poster_url") else None,
         studios=studios,
-        synopsis=(str(raw.get("synopsis")).strip() or None) if raw.get("synopsis") else None,
+        synopsis=clean_synopsis(raw.get("synopsis")),
         completed=raw.get("completed") if isinstance(raw.get("completed"), bool) else None,
         aliases=tuple(str(a).strip() for a in raw.get("aliases") or [] if str(a).strip()),
         tags=tags,
@@ -569,6 +574,11 @@ async def try_client(session: AsyncSession) -> DramadexClient | None:
     Absence is not an error: dramatarr runs without it, the same way it ran before it existed.
     Every caller treats `None` as "this feature is not switched on".
     """
+    from app.config import get_settings
+
+    runtime = get_settings()
+    if runtime.catalogue_url and runtime.catalogue_key:
+        return DramadexClient(_valid_base_url(runtime.catalogue_url), runtime.catalogue_key)
     settings = SettingsService(session)
     base_url = str(await settings.get(BASE_URL_SETTING, "") or "").strip()
     api_key = str(await settings.get(API_KEY_SETTING, "") or "").strip()

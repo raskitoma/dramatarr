@@ -27,7 +27,6 @@ import {
   useDeleteRequest,
   usePatchRequest,
   useRequestCounts,
-  usePrepareFolder,
   type AdminSeriesRequest,
   type RequestStatus,
 } from '@/api/requests'
@@ -50,18 +49,17 @@ import {
   CheckIcon,
   ClockIcon,
   ExternalLinkIcon,
-  FolderIcon,
   RequestIcon,
   TrashIcon,
 } from '@/components/icons'
 
+import { RequestAcquisition } from '@/components/admin/RequestAcquisition'
+import { useQueueEvents } from '@/hooks/useQueueEvents'
 import styles from './AdminRequestsPage.module.css'
 
 const PAGE_SIZE = 25
 
-/** Where the owner actually goes to find a requested show. Change it here; it is a bookmark,
- *  not a service this application calls, so it needs no setting and no key. */
-const DRAMADOWN_URL = 'https://dramadown.raskitoma.io'
+const ACQUISITION_URL = '/admin/acquire'
 
 const STATUS_TONE: Record<RequestStatus, BadgeTone> = {
   pending: 'warning',
@@ -89,6 +87,11 @@ export function AdminRequestsPage() {
   const { t } = useTranslation()
   const [filter, setFilter] = useState<Filter>('pending')
   const [page, setPage] = useState(1)
+
+  // A download finishing fulfils requests from the worker, not from this page. The stream is
+  // what closes rows that are not rendered with an approved acquisition panel — a pending
+  // duplicate on another tab or page, and the counts.
+  useQueueEvents(true, { refreshRequestsOnOpen: true })
 
   const counts = useRequestCounts()
   const listing = useAdminRequests({ status: filter, page, pageSize: PAGE_SIZE })
@@ -118,14 +121,11 @@ export function AdminRequestsPage() {
           </h1>
           <p className={styles.intro}>{t('admin.requests.intro')}</p>
 
-          {/* A shortcut, and only a shortcut. Attending a request means going and finding the
-              show by hand, and DramaDown is where the owner does that — so the useful thing
-              this screen can offer is one click to the other tab, not an integration. Nothing
-              here talks to it: no request is handed over, no transfer is started, and closing
-              that tab leaves this page exactly as it was. */}
+          {/* Acquisition is explicit: opening this page or approving a request does not
+              enqueue a download. The admin chooses its source and metadata there. */}
           <a
             className={styles.shortcut}
-            href={DRAMADOWN_URL}
+            href={ACQUISITION_URL}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -217,17 +217,18 @@ function RequestRow({ row }: { row: AdminSeriesRequest }) {
   const toast = useToast()
   const patch = usePatchRequest()
   const remove = useDeleteRequest()
-  const folder = usePrepareFolder()
 
   const [replying, setReplying] = useState(false)
   const [reply, setReply] = useState(row.adminNote ?? '')
+  const [reviewDownload, setReviewDownload] = useState(true)
+  const [downloadLanguages, setDownloadLanguages] = useState('es,en')
 
   const links = externalLinks(row.ids)
   const open = OPEN_REQUEST_STATUSES.includes(row.status)
 
   const setStatus = (status: RequestStatus, adminNote?: string) => {
     patch.mutate(
-      { id: row.id, patch: { status, ...(adminNote === undefined ? {} : { adminNote }) } },
+      { id: row.id, patch: { status, reviewBeforeDownload: reviewDownload, languages: downloadLanguages.split(',').map(v => v.trim()).filter(Boolean), ...(adminNote === undefined ? {} : { adminNote }) } },
       {
         onSuccess: () => {
           setReplying(false)
@@ -285,6 +286,7 @@ function RequestRow({ row }: { row: AdminSeriesRequest }) {
           {row.provider ? <span className={styles.provider}>{row.provider}</span> : null}
         </div>
 
+        {open && <RequestAcquisition id={row.id} approved={row.status === 'approved'} review={reviewDownload} languages={downloadLanguages} onReview={setReviewDownload} onLanguages={setDownloadLanguages} />}
         {row.note ? (
           <p className={styles.note}>
             <span className={styles.noteLabel}>{t('admin.requests.requesterNote')}</span>
@@ -384,27 +386,6 @@ function RequestRow({ row }: { row: AdminSeriesRequest }) {
             {t('admin.requests.reopen')}
           </Button>
         )}
-
-        {/* Where to put the files. Named canonically before anything lands in it, so the
-            scan that picks them up already knows what they are. */}
-        <Button
-          size="sm"
-          loading={folder.isPending}
-          onClick={() =>
-            folder.mutate(row.id, {
-              onSuccess: (made) =>
-                toast.show(
-                  made.created
-                    ? t('admin.requests.folderCreated', { path: made.path })
-                    : t('admin.requests.folderExists', { path: made.path }),
-                  'success',
-                ),
-            })
-          }
-        >
-          <FolderIcon size="1em" aria-hidden="true" />
-          {t('admin.requests.prepareFolder')}
-        </Button>
 
         <IconButton
           label={t('admin.requests.deleteRow')}

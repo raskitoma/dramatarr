@@ -22,6 +22,17 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def _fresh_wishlist_search_cache() -> Generator[None, None, None]:
+    """The wishlist search keeps each query's window in-process for a minute. Tests reuse one
+    fake indexer URL and the same queries, so without this one test's answer is the next's."""
+    from app.services import requests as requests_service
+
+    requests_service.clear_search_cache()
+    yield
+    requests_service.clear_search_cache()
+
+
 @pytest.fixture
 def tmp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
     """Point the app at throwaway library/data dirs and reset the settings cache."""

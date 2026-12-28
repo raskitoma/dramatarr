@@ -27,13 +27,11 @@ class UTCDateTime(TypeDecorator):
     def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
         if value is None:
             return None
-        if value.tzinfo is None:
-            from datetime import UTC
-
-            return value.replace(tzinfo=UTC)
         from datetime import UTC
 
-        return value.astimezone(UTC)
+        if value.tzinfo is not None:
+            value = value.astimezone(UTC)
+        return value.replace(tzinfo=None)
 
     def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
         if value is None:
@@ -126,6 +124,8 @@ class MediaStatus(enum.StrEnum):
 
 
 class JobType(enum.StrEnum):
+    DOWNLOAD_SERIES = "download_series"
+    FIND_SOURCE = "find_source"
     LIBRARY_SCAN = "library_scan"
     METADATA_REFRESH = "metadata_refresh"
     IMAGE_CACHE = "image_cache"

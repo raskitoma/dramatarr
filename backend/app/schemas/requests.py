@@ -79,6 +79,17 @@ class RequestSearchResults(APIModel):
     #: title by name in that state — the free-text path does not depend on any provider.
     configured: bool = True
     results: list[RequestCandidate] = Field(default_factory=list)
+    #: Whether another page follows this one (`hasMore`). Ask for it with
+    #: `offset = offset + limit` and the same `limit` — the merged order is built per page size.
+    has_more: bool = False
+    offset: int = 0
+    #: The page size actually applied. A literal, not `DEFAULT_SEARCH_LIMIT`: the service
+    #: imports this module, so importing it back would be a cycle.
+    limit: int = 10
+    #: The id of the ranked list this page was cut from, present when `hasMore`. Send it back
+    #: as `snapshot` with the next `offset`: the server then slices that same list, or answers
+    #: 409 `REQUEST_SEARCH_EXPIRED` once it is gone — never a page from a re-ranked list.
+    snapshot: str | None = None
 
 
 # --- Asking ------------------------------------------------------------------------------------
@@ -177,18 +188,21 @@ class RequestPatchIn(APIModel):
     """The admin's answer. Every field optional; omitted means untouched."""
 
     status: RequestStatusName | None = None
+    review_before_download: bool = True
+    languages: list[str] = Field(default_factory=lambda: ["es", "en"], min_length=1, max_length=5)
+
+    @field_validator("languages")
+    @classmethod
+    def validate_languages(cls, values: list[str]) -> list[str]:
+        import re
+
+        if any(not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})?", v) for v in values):
+            raise ValueError("Use language codes such as es, en, pt-BR")
+        return list(dict.fromkeys(values))
+
     admin_note: str | None = Field(default=None, max_length=1000)
     #: Ties the request to the series it became. Validated to exist; `""` clears the link.
     series_id: str | None = Field(default=None, max_length=32)
-
-
-class RequestFolderOut(APIModel):
-    """Where to put the files, and whether this call is what created it."""
-
-    #: Library-relative, which is what the admin needs to navigate to on the share.
-    path: str
-    #: False when the directory was already there. Not an error — see the route.
-    created: bool = False
 
 
 class RequestCounts(APIModel):
@@ -206,7 +220,6 @@ __all__ = [
     "RequestCandidate",
     "RequestCounts",
     "RequestCreateIn",
-    "RequestFolderOut",
     "RequestIdsIn",
     "RequestPatchIn",
     "RequestRequester",

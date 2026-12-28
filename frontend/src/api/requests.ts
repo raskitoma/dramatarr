@@ -5,12 +5,17 @@
  * member-facing list too, or the person who asked keeps seeing "pending" until they reload.
  * Splitting this file would put those two facts in two places.
  *
- * Nothing here downloads anything, and the UI should not suggest otherwise. A request is a
- * note for the admin to act on by hand — every string in `@/i18n` that describes this feature
- * was written to say "ask", never "get".
+ * Creating a request asks the admin. Approval queues automatic provider/language discovery;
+ * reviewed source acceptance (or an exact-id automatic match) queues acquisition.
  */
 
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query'
 
 import { api } from '@/api/client'
 import type { Page } from '@/api/types'
@@ -82,7 +87,19 @@ export interface RequestSearchResults {
    */
   configured: boolean
   results: RequestCandidate[]
+  /** Whether another page follows. Ask for it at `offset + limit`, with the same `limit`: the
+   *  server builds its merged order page by page, so a different size reshuffles it. */
+  hasMore: boolean
+  offset: number
+  limit: number
+  /** The id of the ranked list this page was cut from, present when `hasMore`. Sent back with
+   *  every later page so the server slices that same list; once it has expired the server
+   *  answers 409 `REQUEST_SEARCH_EXPIRED` instead of a page from a re-ranked one. */
+  snapshot?: string | null
 }
+
+/** The error code for a "load more" whose first page the server no longer holds. */
+export const REQUEST_SEARCH_EXPIRED = 'REQUEST_SEARCH_EXPIRED'
 
 export interface RequestSeriesRef {
   id: string
@@ -146,6 +163,8 @@ export interface RequestInput {
 export interface RequestPatch {
   status?: RequestStatus
   adminNote?: string | null
+  reviewBeforeDownload?: boolean
+  languages?: string[]
   /** `''` clears the link; an unknown id is refused with `SERIES_NOT_FOUND`. */
   seriesId?: string | null
 }
@@ -169,34 +188,115 @@ export const requestKeys = {
  * Deliberately broad, and cheap: these are four small queries in a household of six people.
  * Being precise here would buy nothing and would eventually leave one of the four stale — the
  * admin's count badge is the one that would go unnoticed longest.
+ *
+ * Exported because the table is also written by the queue worker: a finished `download_series`
+ * job fulfils the request it came from and every open duplicate of it, so the screens watching
+ * that job call this too instead of repeating the key strings.
+ *
+ * A query on its first load needs a second pass. query-core cancels an in-flight fetch only
+ * when the query already holds data; with none, an invalidation is handed the promise that is
+ * already running, and its answer may predate the write being announced. So those queries are
+ * invalidated once more after that fetch settles. Queries that hold data are untouched by
+ * this: their in-flight fetch is cancelled and restarted as before.
+ *
+ * That covers the dashboard's stats too: its tile reads the pending count out of
+ * `/admin/stats`, which lives under the admin key space rather than this one.
  */
-async function invalidateRequests(client: QueryClient): Promise<void> {
-  await client.invalidateQueries({ queryKey: requestKeys.all })
-  // The dashboard tile reads the pending count out of `/admin/stats`, which lives under the
-  // admin key space rather than this one.
-  await client.invalidateQueries({ queryKey: ['admin', 'stats'] })
+export async function invalidateRequests(client: QueryClient): Promise<void> {
+  const cache = client.getQueryCache()
+  const firstLoads = INVALIDATED_KEYS.flatMap((queryKey) =>
+    cache.findAll({ queryKey, fetchStatus: 'fetching' }),
+  ).filter((query) => query.state.data === undefined && !awaitingFollowUp.has(query))
+  for (const query of firstLoads) awaitingFollowUp.add(query)
+
+  await Promise.all(INVALIDATED_KEYS.map((queryKey) => client.invalidateQueries({ queryKey })))
+    .finally(() => {
+      for (const query of firstLoads) awaitingFollowUp.delete(query)
+    })
+    .then(() => {
+      // Only where the first load actually delivered something stale. One that failed or is
+      // paused has nothing wrong on screen, and by now holds data or is idle, so this pass
+      // cannot find itself waiting on a first load again.
+      const stale = firstLoads.filter((query) => query.state.data !== undefined)
+      if (stale.length === 0) return
+      return client.invalidateQueries({ predicate: (query) => stale.includes(query) })
+    })
 }
+
+/** The request queries, and the admin stats that count them (`adminKeys.stats()`, spelled out
+ *  because `@/api/admin` is not imported here). */
+const INVALIDATED_KEYS: readonly (readonly string[])[] = [requestKeys.all, ['admin', 'stats']]
+
+/** First loads that already have a follow-up queued: a second event landing during the same
+ *  fetch is covered by it, and must not add a refetch of its own. */
+const awaitingFollowUp = new WeakSet<object>()
 
 // --- Member --------------------------------------------------------------------------------
 
 const MIN_QUERY_LENGTH = 2
 
+/** Ten cards a page, in the server's relevance order; "load more" asks for the next ten. */
+export const REQUEST_SEARCH_PAGE_SIZE = 10
+
+/**
+ * The wishlist search, one page at a time.
+ *
+ * Infinite rather than numbered, because the order is relevance: what a member wants is
+ * nearly always on the first page, and the rest is "show me more like this", not a place to
+ * jump to. The query text is in the key, so a new search starts again from the first page
+ * instead of appending to the old one; the page size is in it too, because the server's order
+ * depends on it (see `RequestSearchResults.hasMore`).
+ */
+/** Where the next page starts, and which ranked list it is cut from. */
+interface RequestSearchPageParam {
+  offset: number
+  snapshot?: string
+}
+
+function requestSearchKey(trimmed: string, shortDrama: boolean) {
+  return [...requestKeys.search(trimmed, shortDrama), REQUEST_SEARCH_PAGE_SIZE] as const
+}
+
 export function useRequestSearch(query: string, shortDrama = false) {
   const trimmed = query.trim()
-  return useQuery({
-    queryKey: requestKeys.search(trimmed, shortDrama),
-    queryFn: () =>
+  return useInfiniteQuery({
+    queryKey: requestSearchKey(trimmed, shortDrama),
+    queryFn: ({ pageParam }) =>
       api.get<RequestSearchResults>('/requests/search', {
         q: trimmed,
+        limit: REQUEST_SEARCH_PAGE_SIZE,
+        offset: pageParam.offset,
+        // Only on continuations: page one always asks for a fresh ranking.
+        snapshot: pageParam.offset > 0 ? pageParam.snapshot : undefined,
         // Omitted rather than sent false, so the default mode keeps its existing cache key
         // and its existing URL.
         shortDrama: shortDrama || undefined,
       }),
+    initialPageParam: { offset: 0 } as RequestSearchPageParam,
+    // Driven by the server's `hasMore`, never by "the page came back full": a full last page
+    // would otherwise offer a button that loads nothing. The snapshot is carried forward from
+    // the page that offered the next one, so every page is cut from page one's list. (A
+    // refetch recomputes these from the refetched pages, so it picks up a fresh snapshot.)
+    getNextPageParam: (last, _pages, lastParam): RequestSearchPageParam | undefined =>
+      last.hasMore
+        ? {
+            offset: lastParam.offset + REQUEST_SEARCH_PAGE_SIZE,
+            snapshot: last.snapshot ?? lastParam.snapshot,
+          }
+        : undefined,
     enabled: trimmed.length >= MIN_QUERY_LENGTH,
     // The indexer answers this over the network; re-running it because a component remounted
     // would cost a member a second wait for an answer that has not changed.
     staleTime: 60_000,
   })
+}
+
+/** Throw away every loaded page of this search and ask for page one again — what "load more"
+ *  falls back to when the server no longer holds the list page one was cut from. */
+export function useRestartRequestSearch(query: string, shortDrama = false) {
+  const client = useQueryClient()
+  const trimmed = query.trim()
+  return () => client.resetQueries({ queryKey: requestSearchKey(trimmed, shortDrama) })
 }
 
 /** How many answered requests this member has not seen yet.
@@ -298,28 +398,6 @@ export function usePatchRequest() {
     mutationFn: ({ id, patch }: { id: string; patch: RequestPatch }) =>
       api.patch<AdminSeriesRequest>(`/admin/requests/${encodeURIComponent(id)}`, patch),
     onSuccess: () => invalidateRequests(client),
-  })
-}
-
-export interface RequestFolder {
-  /** Library-relative, which is what you navigate to on the share. */
-  path: string
-  /** False when the directory was already there — not an error. */
-  created: boolean
-}
-
-/**
- * Create the destination directory for a request, named the way the scanner reads it.
- *
- * The only wishlist call that touches the library mount, and all it does is `mkdir`. Its value
- * is the *name*: a folder called `Fruit Dimension Orange Light Redemption (2025)` scans into a
- * series with that title and that year, so there is nothing to fix in the editor afterwards
- * and nothing for the renamer to correct. A folder typed by hand almost never does that.
- */
-export function usePrepareFolder() {
-  return useMutation({
-    mutationFn: (id: string) =>
-      api.post<RequestFolder>(`/admin/requests/${encodeURIComponent(id)}/folder`),
   })
 }
 

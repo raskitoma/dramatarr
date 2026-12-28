@@ -42,6 +42,8 @@ async def search_requests(
     limit: Annotated[int, Query(ge=1, le=requests_service.MAX_SEARCH_LIMIT)] = (
         requests_service.DEFAULT_SEARCH_LIMIT
     ),
+    offset: Annotated[int, Query(ge=0, le=requests_service.MAX_SEARCH_OFFSET)] = 0,
+    snapshot: Annotated[str | None, Query(max_length=64)] = None,
     short_drama: Annotated[bool, Query(alias="shortDrama")] = False,
 ) -> RequestSearchResults:
     """Find something to ask for.
@@ -57,8 +59,16 @@ async def search_requests(
     TMDB entirely. TMDB's catalogue is conventional television, so for a vertical-drama query
     the closest thing it has is the ordinary series that most resembles the title — which is
     exactly the noise this mode removes.
+
+    Paged: `limit` results (10 by default) from `offset`, in relevance order, with `hasMore`
+    saying whether to offer "load more". Page one returns a `snapshot` id; sending it back
+    with each later `offset` slices that same ranked list, so walking `offset` by `limit`
+    neither repeats nor skips a card even if the indexer syncs in between. An expired snapshot
+    is a 409 `REQUEST_SEARCH_EXPIRED`: start again from page one.
     """
-    return await requests_service.search(session, user, q, limit=limit, short_drama=short_drama)
+    return await requests_service.search(
+        session, user, q, limit=limit, offset=offset, snapshot=snapshot, short_drama=short_drama
+    )
 
 
 @router.post("/acknowledge", response_model=Ok)

@@ -16,6 +16,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 
 import { ADMIN_EVENTS_URL, adminKeys } from '@/api/admin'
+import { invalidateRequests } from '@/api/requests'
 import type { Job, JobDetail, Page, QueueState } from '@/api/types'
 
 const BASE_DELAY_MS = 1_000
@@ -90,7 +91,19 @@ function applyJob(client: QueryClient, job: Job): void {
   })
 }
 
-export function useQueueEvents(enabled = true): QueueEventsResult {
+export interface QueueEventsOptions {
+  /**
+   * Refetch the request queries when the stream opens for the first time too. A download that
+   * finishes between a page's initial list fetch and the subscription is otherwise never heard.
+   * Only a screen that shows requests should ask for this.
+   */
+  refreshRequestsOnOpen?: boolean
+}
+
+export function useQueueEvents(
+  enabled = true,
+  { refreshRequestsOnOpen = false }: QueueEventsOptions = {},
+): QueueEventsResult {
   const client = useQueryClient()
   const [connected, setConnected] = useState(false)
 
@@ -105,6 +118,7 @@ export function useQueueEvents(enabled = true): QueueEventsResult {
     let source: EventSource | null = null
     let timer: ReturnType<typeof setTimeout> | null = null
     let attempt = 0
+    let openedBefore = false
 
     function refreshLists(): void {
       void client.invalidateQueries({ queryKey: adminKeys.jobLists() })
@@ -127,6 +141,18 @@ export function useQueueEvents(enabled = true): QueueEventsResult {
       stream.addEventListener('open', () => {
         attempt = 0
         setConnected(true)
+        // Events are not replayed. Whatever was created or finished while the stream was down
+        // is simply missing, so a reconnect refetches everything an event would have. The
+        // first open skips this: the queries mounting alongside it are fetching already —
+        // unless the caller shows requests, whose first fetch can predate the subscription.
+        if (openedBefore) {
+          refreshLists()
+          void client.invalidateQueries({ queryKey: adminKeys.stats() })
+          void invalidateRequests(client)
+        } else if (refreshRequestsOnOpen) {
+          void invalidateRequests(client)
+        }
+        openedBefore = true
       })
 
       stream.addEventListener('error', () => {
@@ -153,6 +179,12 @@ export function useQueueEvents(enabled = true): QueueEventsResult {
       stream.addEventListener('job.finished', (event) => {
         onJob(true)(event)
         void client.invalidateQueries({ queryKey: adminKeys.stats() })
+        // An imported download fulfils its request and every open duplicate of it, so the
+        // wishlist is stale the moment this arrives. Only that job type writes to requests;
+        // a scan finishing several times an hour must not refetch them.
+        const raw = eventPayload(event)
+        const job = raw === null ? null : parseJob(raw)
+        if (job?.type === 'download_series') void invalidateRequests(client)
       })
 
       stream.addEventListener('queue.state', (event) => {
@@ -173,7 +205,7 @@ export function useQueueEvents(enabled = true): QueueEventsResult {
       source?.close()
       source = null
     }
-  }, [client, enabled])
+  }, [client, enabled, refreshRequestsOnOpen])
 
   return { connected }
 }

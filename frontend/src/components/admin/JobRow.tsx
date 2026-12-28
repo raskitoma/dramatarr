@@ -1,3 +1,4 @@
+import { JobErrorButton } from '@/components/Reporter'
 /** One job in the queue page: summary line, optional live progress, and an expandable log.
  *
  * The log is fetched lazily — `GET /admin/jobs/{id}` returns the full log with the job, and a
@@ -18,6 +19,7 @@ import { IconButton } from '@/components/IconButton'
 import { ProgressBar } from '@/components/ProgressBar'
 import { Spinner } from '@/components/Spinner'
 import { formatDuration, formatPercent, formatRelativeTime } from '@/lib/format'
+import { AcquisitionProgress } from './AcquisitionProgress'
 import styles from './JobRow.module.css'
 
 const LOG_POLL_MS = 3_000
@@ -111,8 +113,8 @@ export function JobRow({
 
         <div className={styles.identity}>
           <span className={styles.type}>{t(`admin.jobType.${job.type}`)}</span>
-          {job.seriesTitle !== null && job.seriesTitle !== '' ? (
-            <span className={styles.target}>{job.seriesTitle}</span>
+          {(job.seriesTitle || job.payload.title) ? (
+            <span className={styles.target}>{job.seriesTitle || String(job.payload.title || '')}</span>
           ) : null}
         </div>
 
@@ -136,7 +138,7 @@ export function JobRow({
         {actions ? <div className={styles.actions}>{actions}</div> : null}
       </div>
 
-      {live && job.status === 'running' ? (
+      {live && job.status === 'running' && job.type !== 'download_series' ? (
         <div className={styles.progress}>
           <ProgressBar
             percent={job.progressPercent}
@@ -155,8 +157,9 @@ export function JobRow({
         </div>
       ) : null}
 
+      <AcquisitionProgress job={job} />
       {job.error !== null && job.error !== '' ? (
-        <p className={styles.error}>{job.error}</p>
+        <JobErrorButton job={job} />
       ) : null}
 
       {/* The wrapper always exists so `aria-controls` resolves; its contents mount on expand,

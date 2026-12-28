@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:////data/dramatarr.db"
     library_root: Path = Path("/library")
     data_dir: Path = Path("/data")
+    # Same staging filesystem is mounted at this path in API and download engine.
+    download_staging_root: Path = Path("/incoming")
+    downloader_url: str = "http://downloader:3000"
+    downloader_key: str = ""
+    catalogue_url: str = ""
+    catalogue_key: str = ""
 
     # --- Public identity ------------------------------------------------------------------
     public_url: str = "http://localhost:8080"
@@ -72,6 +78,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment.lower() in {"production", "prod"}
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.database_url.startswith(("postgres", "postgresql"))
 
     @property
     def webauthn_origins(self) -> list[str]:

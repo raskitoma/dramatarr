@@ -35,17 +35,33 @@ depends_on: str | None = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("series") as batch:
-        batch.add_column(
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.add_column(
+                sa.Column(
+                    "artwork_locked",
+                    sa.Boolean(),
+                    nullable=False,
+                    server_default=sa.false(),
+                )
+            )
+    else:
+        op.add_column(
+            "series",
             sa.Column(
                 "artwork_locked",
                 sa.Boolean(),
                 nullable=False,
                 server_default=sa.false(),
-            )
+            ),
         )
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("series") as batch:
-        batch.drop_column("artwork_locked")
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("series") as batch:
+            batch.drop_column("artwork_locked")
+    else:
+        op.drop_column("series", "artwork_locked")
