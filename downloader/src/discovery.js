@@ -1,6 +1,7 @@
 'use strict';
 
 const { logEvent } = require('./log');
+const flareSolverr = require('./flaresolverr');
 
 // These are provider namespaces published by Dramafren, not arbitrary user-supplied hosts.
 const PROVIDERS = ['reelshort', 'dramabox', 'goodshort', 'dramawave', 'netshort', 'shortmax', 'flickreels', 'radreel', 'stardusttv', 'idrama', 'flextv', 'starshort', 'kalostv', 'dramabite', 'shotshort', 'dramapops', 'microdrama', 'shortwave', 'moboreels', 'reelfren'];
@@ -138,6 +139,7 @@ async function navigateDiscovery(page, url, readySelector, timeout = discoveryLi
   };
   page.on('response', remember);
   try {
+    await flareSolverr.applyCachedClearance(page, url.href);
     const navigation = page.goto(url.href, {waitUntil:'domcontentloaded', timeout});
     // Child frames can stall the lifecycle. Only accept early readiness after the requested
     // main document has received a successful response and contains the expected content.
@@ -152,6 +154,9 @@ async function navigateDiscovery(page, url, readySelector, timeout = discoveryLi
     return await Promise.race([navigation, content]);
   } catch (error) {
     if (error.name === 'TimeoutError' && response?.headers()['cf-mitigated'] === 'challenge') {
+      // With FlareSolverr configured, hand the stuck challenge to the challenge handler,
+      // which can ask FlareSolverr for a clearance.
+      if (flareSolverr.isEnabled()) return response;
       throw new Error('Provider access challenge did not finish loading before the navigation deadline', {cause:error});
     }
     throw error;
@@ -238,7 +243,10 @@ async function runSearch(page, options, waitForChallenge, {state, limits, deadli
         home.search = new URLSearchParams({page:'home',lang}).toString();
         const searchSelector = 'input[name="q"],input[name="query"],input[name="search"],input[name="keyword"],input[type="search"],input[placeholder*="Search"],input[placeholder*="search"]';
         const response = await navigateDiscovery(page, home, searchSelector, within(limits.navTimeoutMs));
-        if (response && response.status() >= 500) throw new Error(`HTTP ${response.status()}`);
+        // Cloudflare serves its interstitial with 503 and `cf-mitigated: challenge`; that goes to
+        // the challenge handler (and FlareSolverr, when configured), not treated as an origin error.
+        const challenged = response && String(response.headers?.()?.['cf-mitigated'] || '').toLowerCase() === 'challenge';
+        if (response && response.status() >= 500 && !challenged) throw new Error(`HTTP ${response.status()}`);
         step = response?.headers()['cf-mitigated'] === 'challenge' ? 'Provider access challenge' : 'Checking provider access';
         await clearChallenge();
         step = 'Reading provider search form';
@@ -306,6 +314,7 @@ async function runSearch(page, options, waitForChallenge, {state, limits, deadli
               ]);
             } else {
               direct.searchParams.set('input_raw',sourceUrl);direct.searchParams.set('lang',actualLang);
+              await flareSolverr.applyCachedClearance(page, direct.href);
               await page.goto(direct.href,{waitUntil:'domcontentloaded',timeout:within(limits.navTimeoutMs)});
             }
             await clearChallenge();

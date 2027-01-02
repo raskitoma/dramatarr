@@ -8,6 +8,8 @@ const { connect } = require('puppeteer-real-browser');
 
 const { assertSafeUrl, DEFAULT_USER_AGENT } = require('./net');
 const { logEvent } = require('./log');
+const flareSolverr = require('./flaresolverr');
+const { applyCachedClearance } = flareSolverr;
 
 const MEDIA_URL_PATTERN = /\.(m3u8|mp4|ts)(\?|#|$)/i;
 
@@ -948,6 +950,7 @@ async function extractViaInPageQualities(page, meta, options) {
     if (episode !== meta.currentEp) {
       const next = new URL(watchUrl.href);
       next.searchParams.set('ep', String(episode));
+      await applyCachedClearance(page, next.href);
       await page.goto(next.href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
       await waitForChallenge(page, challengeTimeoutMs, () => {}).catch(() => {});
     }
@@ -1245,13 +1248,18 @@ async function extractDramaVideoUris(url, options = {}) {
   const abortIfCancelled = () => {
     if (signal?.aborted) throw new Error('Cancelled.');
   };
+  // Same as waitForChallenge, plus a FlareSolverr clearance when the challenge does not clear
+  // and FLARESOLVERR_URL is set. With it unset this is exactly waitForChallenge.
+  const challengeWaiter = (pg, timeout, progress, opts) =>
+    flareSolverr.clearChallenge(pg, timeout, progress, opts, waitForChallenge);
 
   try {
     page.setDefaultNavigationTimeout(navigationTimeoutMs);
     if (options.discovery) {
-      return await require('./discovery').searchWithPage(page, { ...options.discovery, signal, onProgress }, waitForChallenge);
+      return await require('./discovery').searchWithPage(page, { ...options.discovery, signal, onProgress }, challengeWaiter);
     }
     await installMediaHook(page);
+    await applyCachedClearance(page, target.href);
 
     // Navigate, clear the challenge and read the player's metadata as one
     // retryable unit. These origins intermittently answer with a Cloudflare 5xx
@@ -1271,15 +1279,27 @@ async function extractDramaVideoUris(url, options = {}) {
       });
 
       try {
-        const response = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: navigationTimeoutMs });
+        let response;
+        try {
+          response = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: navigationTimeoutMs });
+        } catch (navErr) {
+          // A challenge document that never finishes loading: let the challenge handler
+          // (and FlareSolverr, when configured) deal with it instead of failing here.
+          if (!(flareSolverr.isEnabled() && navErr?.name === 'TimeoutError')) throw navErr;
+          response = null;
+        }
         abortIfCancelled();
 
         const status = typeof response?.status === 'function' ? response.status() : 0;
-        if (status >= 500) {
+        // Cloudflare serves its interstitial with 403 or 503 and `cf-mitigated: challenge`;
+        // that is a challenge to wait out (or hand to FlareSolverr), not an origin error.
+        const mitigated = typeof response?.headers === 'function'
+          && String(response.headers()?.['cf-mitigated'] || '').toLowerCase() === 'challenge';
+        if (status >= 500 && !mitigated) {
           throw new Error(`The site returned HTTP ${status} (origin error, not a block).`);
         }
 
-        await waitForChallenge(page, challengeTimeoutMs, onProgress);
+        await challengeWaiter(page, challengeTimeoutMs, onProgress, { signal, reloadUrl: target.href, navigationTimeoutMs });
         abortIfCancelled();
 
         onProgress({ stage: 'loading_metadata', message: 'Page challenge solved. Extracting episode playlist metadata...' });
@@ -1378,6 +1398,7 @@ async function extractDramaVideoUris(url, options = {}) {
       });
 
       // Reload so the player runs from a clean state with the hook in place.
+      await applyCachedClearance(page, target.href);
       await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: navigationTimeoutMs }).catch(() => {});
       await waitForChallenge(page, challengeTimeoutMs, () => {}).catch(() => {});
 

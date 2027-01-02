@@ -226,6 +226,10 @@ series total or the original source URL.
 | `DRAMADOWN_BACKEND` | `auto` | `auto` (native, falling back to yt-dlp), `native`, or `ytdlp`. |
 | `MAX_EPISODES` | `0` | Cap how many episodes are resolved. `0` means all — useful for testing a new site. |
 | `CHALLENGE_ATTEMPTS` | `3` | Navigation retries when the origin errors or the challenge sticks. |
+| `FLARESOLVERR_URL` | unset (disabled) | FlareSolverr endpoint (e.g. `http://10.0.50.240:8191/v1`). When set, a Cloudflare challenge on `*.dramafren.org` or `reelfren.net` that does not clear (loop or timeout) makes the downloader ask FlareSolverr for that URL, set the page User-Agent to the one FlareSolverr used, install its cookies (including `cf_clearance`) and reload once. Cached clearances are reused for later navigations on the same host until they expire. Under the unified Compose stack set it in `runtime/downloader.env`. Cookie values are never logged. |
+| `FLARESOLVERR_TIMEOUT_MS` | `60000` | FlareSolverr's per-solve budget (`maxTimeout`), 5000-300000. |
+| `FLARESOLVERR_CACHE_TTL_MS` | `1500000` | Longest a clearance is cached per host (also capped by the cookie's own expiry), 60000-86400000. |
+| `FLARESOLVERR_FAILURE_COOLDOWN_MS` | `300000` | After a failed or rejected solve, the same host is not asked again for this long. |
 
 ---
 
