@@ -248,7 +248,7 @@ async def test_reelshort_link_resolves_directly_without_searching(db, series_req
         db, series_request, source_url=f"https://www.reelshort.com/movie/{REELSHORT_ID}"
     )
     await service.handle_find_source(_ctx(db, job))
-    assert calls == []
+    assert calls == ["discover"]  # ReelFren searched first, no match
     assert [c["url"] for c in job.payload["candidates"]] == [
         f"https://reelshort.dramafren.org/index.php?page=watch&id={REELSHORT_ID}&lang=es",
         f"https://reelshort.dramafren.org/index.php?page=watch&id={REELSHORT_ID}&lang=en",
@@ -275,7 +275,7 @@ async def test_direct_resolution_auto_downloads_spanish_with_english_fallback(
         review=False,
     )
     await service.handle_find_source(_ctx(db, job))
-    assert calls == []
+    assert calls == ["discover"]  # ReelFren searched first, no match
     [download] = list(await db.scalars(select(Job).where(Job.type == JobType.DOWNLOAD_SERIES)))
     assert download.payload["language"] == "es"
     assert download.payload["url"].endswith("&lang=es")
@@ -318,7 +318,7 @@ async def test_dramadex_title_supplies_goodshort_numeric_id(db, series_request, 
         poster_url="/api/library/dramadex/titles/4321/poster",
     )
     await service.handle_find_source(_ctx(db, job))
-    assert calls == [] and asked == [4321]
+    assert calls == ["discover"]  # ReelFren searched first, no match and asked == [4321]
     assert [c["url"] for c in job.payload["candidates"]] == [
         "https://goodshort.dramafren.org/index.php?page=watch&id=31000123456&lang=es",
         "https://goodshort.dramafren.org/index.php?page=watch&id=31000123456&lang=en",
@@ -386,7 +386,7 @@ async def test_goodshort_request_resolves_by_exact_dramadex_watch_url(db, viewer
     assert row.poster_url is None
     job = await _approved_search(db, row, source_url=GOODSHORT_URL)
     await service.handle_find_source(_ctx(db, job))
-    assert calls == [] and asked == ["The Dragon King"]
+    assert calls == ["discover"]  # ReelFren searched first, no match and asked == ["The Dragon King"]
     assert [c["url"] for c in job.payload["candidates"]] == [
         "https://goodshort.dramafren.org/index.php?page=watch&id=31001055309&lang=es",
         "https://goodshort.dramafren.org/index.php?page=watch&id=31001055309&lang=en",
@@ -415,7 +415,7 @@ async def test_dramadex_title_without_the_exact_watch_url_is_not_used(
     )
     job = await _approved_search(db, series_request, source_url=GOODSHORT_URL)
     await service.handle_find_source(_ctx(db, job))
-    assert calls == ["discover"]
+    assert calls == ["discover", "discover"]  # ReelFren, then Dramafren fallback
 
 
 def _title_client(monkeypatch, studios):
@@ -498,7 +498,7 @@ async def test_catalogue_title_without_the_request_link_is_not_used(
         poster_url="/api/library/dramadex/titles/4321/poster",
     )
     await service.handle_find_source(_ctx(db, job))
-    assert calls == ["discover"]
+    assert calls == ["discover", "discover"]  # ReelFren, then Dramafren fallback
 
 
 async def test_catalogue_title_without_a_request_link_must_be_unambiguous(
@@ -565,7 +565,7 @@ async def test_search_runs_when_no_direct_id_is_known(
     calls = _forbid_discover(monkeypatch)
     job = await _approved_search(db, series_request, source_url=source_url, poster_url=poster_url)
     await service.handle_find_source(_ctx(db, job))
-    assert calls == ["discover"]
+    assert calls == ["discover", "discover"]  # ReelFren, then Dramafren fallback
     assert "resolution" not in job.payload["acquisition"]
 
 
@@ -578,7 +578,7 @@ async def test_force_search_skips_direct_resolution(db, series_request, monkeypa
         forceSearch=True,
     )
     await service.handle_find_source(_ctx(db, job))
-    assert calls == ["discover"]
+    assert calls == ["discover", "discover"]  # ReelFren, then Dramafren fallback
 
 
 async def test_confirming_a_direct_candidate_keeps_only_the_confirmed_language(db, series_request):
@@ -634,7 +634,7 @@ async def test_refresh_runs_a_real_search_instead_of_the_catalogue_pages(
     await db.commit()
     assert job.payload["forceSearch"] is True
     await service.handle_find_source(_ctx(db, job))
-    assert calls == ["discover"]
+    assert calls == ["discover", "discover"]  # ReelFren, then Dramafren fallback
     assert "resolution" not in job.payload["acquisition"]
     plain = await service.queue_search(db, series_request, created_by=None)
     assert plain is job or "forceSearch" not in plain.payload

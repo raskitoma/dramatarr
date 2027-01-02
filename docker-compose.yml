@@ -34,7 +34,7 @@ services:
       DRAMATARR_LOG_LEVEL: ${DRAMATARR_LOG_LEVEL:-INFO}
       DRAMATARR_QUEUE_CONCURRENCY: ${DRAMATARR_QUEUE_CONCURRENCY:-2}
       DRAMATARR_REELFREN_PRIMARY_FOR_FREEDRAMA: ${DRAMATARR_REELFREN_PRIMARY_FOR_FREEDRAMA:-true}
-      DRAMATARR_REELFREN_DISCOVERY_PRIMARY: ${DRAMATARR_REELFREN_DISCOVERY_PRIMARY:-false}
+      DRAMATARR_REELFREN_DISCOVERY_PRIMARY: ${DRAMATARR_REELFREN_DISCOVERY_PRIMARY:-true}
       # The container's clock, which is what timestamps a log line. **Not** the application's:
       # `app/utils/time.py` works in UTC throughout and stores UTC, so nothing in the database
       # or on the wire moves with this. It is here so a log read at 3am local says 3am.

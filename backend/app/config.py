@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     # (Melolo, BlinkDrama), keeping freedrama.ai as fallback.
     reelfren_primary_for_freedrama: bool = True
     # Use reelfren.net search as primary discovery for all other providers (Dramafren fallback).
-    reelfren_discovery_primary: bool = False
+    reelfren_discovery_primary: bool = True
 
     # --- Public identity ------------------------------------------------------------------
     public_url: str = "http://localhost:8080"

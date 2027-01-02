@@ -243,3 +243,9 @@ async def test_freedrama_request_falls_back_to_freedrama_on_engine_app_error(
     assert len(job.payload["candidates"]) == 1
     assert job.payload["candidates"][0]["url"] == "https://freedrama.ai/en/show/some-melolo-05e6410b"
     assert job.payload["candidates"][0]["route"] == acquisition.ROUTE_FREEDRAMA
+
+
+def test_reelfren_is_the_default_primary_discovery_and_freedrama_source():
+    fields = type(get_settings()).model_fields
+    assert fields["reelfren_discovery_primary"].default is True
+    assert fields["reelfren_primary_for_freedrama"].default is True

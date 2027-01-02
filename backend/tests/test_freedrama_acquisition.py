@@ -293,8 +293,9 @@ async def test_dramafren_request_keeps_the_dramafren_route(db, viewer_user, monk
         monkeypatch,
         [{"title": "El Rey", "url": url, "provider": "reelshort", "language": "es", "idMatch": 1}],
     )
-    assert messages[0] == "Searching Dramafren"
-    assert job.payload["route"] == "dramafren"
+    # ReelFren search is primary by default; the Dramafren candidate it returns keeps its route.
+    assert messages[0] == "Searching ReelFren"
+    assert job.payload["route"] == "reelfren"
     assert [d.payload["route"] for d in downloads] == ["dramafren"]
     assert downloads[0].payload["url"] == url
     assert downloads[0].payload["provider"] == "reelshort"
