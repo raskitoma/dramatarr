@@ -62,6 +62,7 @@ import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from datetime import UTC, datetime
 from typing import ClassVar
 from urllib.parse import urlsplit
@@ -88,7 +89,6 @@ PAGE_SIZE = 50
 #: pages), so a listing that never runs short cannot loop forever.
 MAX_PAGES = 2000
 
-_SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script>", re.S | re.I)
 #: `<slug>-<id8>`: the id8 is the last hyphen-separated part, lowercase hex.
 #: The language segment is absent from the payload's own `path`.
 _SHOW_PATH = re.compile(r"^(?:/([a-z]{2,3}(?:-[A-Za-z0-9]+)?))?/show/([^/]+)-([0-9a-f]{8})(?:/(\d+))?/?$")
@@ -425,14 +425,39 @@ _HYDRATION = re.compile(
 _RESOLVE_CALL = re.compile(r"\(\s*\$R\[(\d+)\]\s*,\s*\$R\[(\d+)\]")
 
 
+class _ScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_script = False
+        self._buf: list[str] = []
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            self._in_script = True
+            self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_script:
+            self.scripts.append("".join(self._buf))
+            self._buf = []
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._buf.append(data)
+
+
 def seroval_script(raw: RawDoc) -> str:
     """Every inline script that touches `$R`, concatenated in document order.
 
     SolidStart streams its state across several scripts that share one
     `self.$R` table, so they are read as one program.
     """
-    text = raw.body.decode("utf-8", "replace")
-    return "\n;".join(s for s in _SCRIPT.findall(text) if "$R[" in s)
+    parser = _ScriptExtractor()
+    parser.feed(raw.body.decode("utf-8", "replace"))
+    parser.close()
+    return "\n;".join(s for s in parser.scripts if "$R[" in s)
 
 
 def hydrated(raw: RawDoc) -> dict[str, object]:

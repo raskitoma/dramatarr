@@ -296,17 +296,78 @@ function parseSeroval(script) {
   return table;
 }
 
-const SCRIPT = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
 const HYDRATION = /_\$HY\.r\[("(?:[^"\\]|\\.)*")\]\s*=\s*\$R\[\d+\]\s*=\s*\(\s*\$R\[(\d+)\]\s*=/g;
 const RESOLVE_CALL = /\(\s*\$R\[(\d+)\]\s*,\s*\$R\[(\d+)\]/g;
 
+/**
+ * Extract inline `<script>` blocks without relying on an HTML tag regex,
+ * handling end tags with trailing whitespace such as `</script >`.
+ * @param {string} html
+ * @returns {Array<{attrs: string, body: string}>}
+ */
+function asciiEqualAt(text, pos, lowerTarget) {
+  if (pos + lowerTarget.length > text.length) return false;
+  for (let i = 0; i < lowerTarget.length; i++) {
+    let code = text.charCodeAt(pos + i);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== lowerTarget.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function extractScripts(html) {
+  const text = String(html || '');
+  const blocks = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('<', cursor);
+    if (start === -1) break;
+    if (!asciiEqualAt(text, start + 1, 'script')) {
+      cursor = start + 1;
+      continue;
+    }
+    const afterTag = text[start + 7];
+    if (afterTag !== undefined && !/[\s>/]/.test(afterTag)) {
+      cursor = start + 7;
+      continue;
+    }
+    const openEnd = text.indexOf('>', start + 7);
+    if (openEnd === -1) break;
+    let searchFrom = openEnd + 1;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf('</', searchFrom);
+      if (idx === -1) break;
+      if (!asciiEqualAt(text, idx + 2, 'script')) {
+        searchFrom = idx + 2;
+        continue;
+      }
+      let k = idx + 8;
+      while (k < text.length && (text[k] === ' ' || text[k] === '\t' || text[k] === '\r' || text[k] === '\n' || text[k] === '\f')) k++;
+      if (text[k] === '>') {
+        closeStart = idx;
+        closeEnd = k + 1;
+        break;
+      }
+      searchFrom = idx + 8;
+    }
+    if (closeStart === -1) break;
+    blocks.push({
+      attrs: text.slice(start + 7, openEnd),
+      body: text.slice(openEnd + 1, closeStart)
+    });
+    cursor = closeEnd;
+  }
+  return blocks;
+}
 /**
  * Each SolidStart query on the page, by key, with its resolved result.
  * @param {string} html
  * @returns {Map<string, unknown>}
  */
 function hydratedQueries(html) {
-  const script = [...String(html || '').matchAll(SCRIPT)].map(m => m[1]).filter(s => s.includes('$R[')).join('\n;');
+  const script = extractScripts(html).map(s => s.body).filter(s => s.includes('$R[')).join('\n;');
   const out = new Map();
   if (!script) return out;
   const table = parseSeroval(script);
@@ -331,14 +392,12 @@ function hydratedQueries(html) {
  * @returns {{signedIn: boolean, providers: string[]}|null}
  */
 function parseSsrState(html) {
-  const text = String(html || '');
-  const scripts = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  for (const match of text.matchAll(scripts)) {
-    const attrs = match[1];
+  for (const block of extractScripts(html)) {
+    const attrs = block.attrs;
     if (!/\bid\s*=\s*["']ssr-state["']/i.test(attrs)) continue;
     if (!/\btype\s*=\s*["']application\/json["']/i.test(attrs)) continue;
     let state;
-    try { state = JSON.parse(match[2]); } catch { return null; }
+    try { state = JSON.parse(block.body); } catch { return null; }
     const identity = state && state.session && state.session.identity;
     if (!identity || typeof identity !== 'object') return null;
     return {
