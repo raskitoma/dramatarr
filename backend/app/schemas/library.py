@@ -595,6 +595,9 @@ class DiscoveredIds(APIModel):
     #: than a source is deliberate.
     dramaboxdb_id: str | None = None
     dramaboxdb_slug: str | None = None
+    #: The DramaDex title id a wishlist card was built from. Stored on the request so source
+    #: acquisition can read that exact title back instead of matching by name.
+    dramadex_id: str | None = None
 
 
 class CastMemberOut(APIModel):

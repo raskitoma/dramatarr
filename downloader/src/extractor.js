@@ -3,9 +3,11 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { connect } = require('puppeteer-real-browser');
 
 const { assertSafeUrl, DEFAULT_USER_AGENT } = require('./net');
+const { logEvent } = require('./log');
 
 const MEDIA_URL_PATTERN = /\.(m3u8|mp4|ts)(\?|#|$)/i;
 
@@ -90,6 +92,125 @@ function clearProfileLocks(userDataDir) {
       /* nothing to clear */
     }
   }
+}
+
+/**
+ * The executable names and arguments of a live process, or null when it is gone (or a
+ * zombie, which has no command line). Linux reads /proc; elsewhere `ps`.
+ * @param {number} pid
+ * @returns {{names: string[], args: string} | null}
+ */
+function inspectProcess(pid) {
+  if (process.platform === 'linux') {
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (!argv.length) return null;
+      const names = [argv[0]];
+      try { names.push(fs.readlinkSync(`/proc/${pid}/exe`)); } catch { /* not ours to read */ }
+      try { names.push(fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim()); } catch { /* gone */ }
+      return { names, args: argv.join(' ') };
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const ps = field => execFileSync('ps', ['-p', String(pid), '-o', `${field}=`], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000
+    }).trim();
+    const args = ps('command');
+    if (!args || /<defunct>/.test(args)) return null;
+    return { names: [ps('comm')], args };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a process is a Chrome/Chromium instance holding exactly this profile. The
+ * executable name is checked (not the arguments, which contain the profile path and often
+ * the word "chrome" themselves), and the profile flag must match the whole directory so
+ * `/app/.chrome-profile` never matches `/app/.chrome-profile2`.
+ */
+function isProfileChrome(info, userDataDir) {
+  if (!info) return false;
+  const isChrome = info.names.some(name => /chrom(e|ium)/i.test(path.basename(String(name || ''))));
+  const escaped = userDataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return isChrome && new RegExp(`(^|\\s)--user-data-dir=${escaped}/?(\\s|$)`).test(info.args);
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/**
+ * Stops a Chrome left running on the persistent profile by an earlier launch.
+ *
+ * chrome-launcher writes `chrome.pid` into the profile as soon as it spawns Chrome, but when
+ * its connection polling gives up it throws without killing that process. The orphan then
+ * finishes starting and holds the profile, so every later launch on it fails. Only a PID that
+ * is alive, is Chrome/Chromium, and carries `--user-data-dir=<this profile>` is signalled;
+ * anything else (a recycled PID, another program) is left alone and only the stale file goes.
+ * @param {string} userDataDir
+ * @param {{graceMs?: number, inspect?: function}} [options]
+ * @returns {Promise<boolean>} true when a process was stopped
+ */
+async function killStaleProfileChrome(userDataDir, options = {}) {
+  if (!userDataDir) return false;
+  const { graceMs = 3000, inspect = inspectProcess } = options;
+  const pidFile = path.join(userDataDir, 'chrome.pid');
+  let raw;
+  try {
+    raw = fs.readFileSync(pidFile, 'utf8').trim();
+  } catch {
+    return false;
+  }
+  const removePidFile = () => {
+    try { fs.rmSync(pidFile, { force: true }); } catch { /* already gone */ }
+  };
+  const pid = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  const holdsProfile = () => isAlive(pid) && isProfileChrome(inspect(pid), userDataDir);
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || !holdsProfile()) {
+    removePidFile();
+    return false;
+  }
+
+  const started = Date.now();
+  let outcome = 'sigterm';
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    removePidFile();
+    return false;
+  }
+  while (Date.now() - started < graceMs && holdsProfile()) await sleep(100);
+  if (holdsProfile()) {
+    outcome = 'sigkill';
+    try { process.kill(pid, 'SIGKILL'); } catch { /* exited meanwhile */ }
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline && holdsProfile()) await sleep(100);
+  }
+  removePidFile();
+  logEvent('browser_stale_pid_killed', { userDataDir, outcome, durationMs: Date.now() - started });
+  return true;
+}
+
+/**
+ * How many 500 ms connection polls chrome-launcher may make. Its default (50, so 25 s) is
+ * shorter than a cold start of the persistent profile, which then "fails" while Chrome is
+ * still starting.
+ * @returns {number}
+ */
+function chromeConnectionRetries() {
+  const configured = Number(process.env.CHROME_LAUNCH_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(configured) && configured > 0
+    ? Math.min(300000, Math.max(10000, configured))
+    : 60000;
+  return Math.ceil(timeoutMs / 500);
 }
 
 /**
@@ -228,45 +349,103 @@ function installMediaHook(page) {
 
 /**
  * Waits for Cloudflare's interstitial to clear.
+ *
+ * A challenge that keeps reloading itself (a fresh `__cf_chl_rt_tk` token, or another
+ * main-frame navigation while still on the interstitial) is not going to solve: after
+ * `maxReloads` cycles this gives up with a `challenge_loop` error instead of burning the
+ * whole timeout. An aborted `options.signal` exits at once.
  * @param {import('puppeteer-core').Page} page
  * @param {number} timeoutMs
  * @param {function} onProgress
+ * @param {{maxReloads?: number, signal?: AbortSignal}} [options]
  * @returns {Promise<void>}
  */
-async function waitForChallenge(page, timeoutMs, onProgress) {
+async function waitForChallenge(page, timeoutMs, onProgress, options = {}) {
+  const { signal } = options;
+  const maxReloads = positiveInt(options.maxReloads) || positiveInt(process.env.CHALLENGE_MAX_RELOADS) || 3;
   const deadline = Date.now() + timeoutMs;
   let announced = false;
+  let seenChallenge = false;
+  let lastToken = null;
+  let reloads = 0;
+  let navigations = 0;
+  const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null;
+  const onNavigated = frame => {
+    if (mainFrame && frame === mainFrame) navigations++;
+  };
+  if (mainFrame && typeof page.on === 'function') page.on('framenavigated', onNavigated);
 
-  while (Date.now() < deadline) {
-    const state = await page
-      .evaluate(() => ({
-        title: document.title || '',
-        hasChallenge: Boolean(
-          document.querySelector('#challenge-running, #cf-challenge-running, #challenge-form, iframe[src*="challenges.cloudflare.com"]')
-        ),
-        blocked: /Access denied|You have been blocked|Error 1015/i.test(document.body?.innerText || ''),
-        ready: typeof window.dramaId !== 'undefined' || Array.isArray(window.chapterIds)
-      }))
-      .catch(() => null);
+  try {
+    while (Date.now() < deadline) {
+      throwIfAborted(signal);
+      const state = await page
+        .evaluate(() => ({
+          title: document.title || '',
+          href: location.href,
+          hasChallenge: Boolean(
+            document.querySelector('#challenge-running, #cf-challenge-running, #challenge-form, iframe[src*="challenges.cloudflare.com"]')
+          ),
+          blocked: /Access denied|You have been blocked|Error 1015/i.test(document.body?.innerText || ''),
+          ready: typeof window.dramaId !== 'undefined' || Array.isArray(window.chapterIds)
+        }))
+        .catch(() => null);
+      throwIfAborted(signal);
 
-    if (state) {
-      if (state.blocked) {
-        throw new Error('The site returned a block page (rate limited or IP banned). Try again later.');
+      if (state) {
+        if (state.blocked) {
+          throw tagged(new Error('The site returned a block page (rate limited or IP banned). Try again later.'), 'blocked');
+        }
+
+        const inChallenge = /just a moment|attention required|checking your browser/i.test(state.title) || state.hasChallenge;
+        if (!inChallenge) return;
+
+        const token = challengeToken(state.href);
+        if (seenChallenge && ((token && token !== lastToken) || navigations > 0)) reloads++;
+        seenChallenge = true;
+        lastToken = token;
+        navigations = 0;
+        if (reloads >= maxReloads) {
+          throw tagged(new Error(`Cloudflare challenge looped (${reloads} reloads without clearing).`), 'challenge_loop');
+        }
+
+        if (!announced) {
+          announced = true;
+          onProgress({ stage: 'challenge', message: 'Cloudflare challenge detected — waiting for it to solve...' });
+        }
       }
 
-      const inChallenge = /just a moment|attention required|checking your browser/i.test(state.title) || state.hasChallenge;
-      if (!inChallenge) return;
-
-      if (!announced) {
-        announced = true;
-        onProgress({ stage: 'challenge', message: 'Cloudflare challenge detected — waiting for it to solve...' });
-      }
+      await sleep(Math.min(1000, Math.max(0, deadline - Date.now())), signal);
     }
-
-    await sleep(1000);
+  } finally {
+    if (mainFrame && typeof page.off === 'function') page.off('framenavigated', onNavigated);
   }
 
-  throw new Error(`Failed to resolve the Cloudflare challenge within ${Math.round(timeoutMs / 1000)}s.`);
+  throwIfAborted(signal);
+  throw tagged(new Error(`Failed to resolve the Cloudflare challenge within ${Math.round(timeoutMs / 1000)}s.`), 'challenge_timeout');
+}
+
+function positiveInt(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : 0;
+}
+
+function tagged(error, code) {
+  error.code = code;
+  error.reason = code;
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw tagged(new Error('Cancelled.'), 'aborted');
+}
+
+/** The per-attempt token Cloudflare adds when a challenge page reloads itself. */
+function challengeToken(href) {
+  try {
+    return new URL(href).searchParams.get('__cf_chl_rt_tk');
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -924,8 +1103,17 @@ async function waitForEpisodeSource(page, options) {
  * @param {number} ms
  * @returns {Promise<void>}
  */
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 /**
@@ -979,7 +1167,10 @@ async function extractDramaVideoUris(url, options = {}) {
     ],
     // customConfig is spread straight into chrome-launcher — this is the only
     // place a browser path or profile directory is actually honoured.
-    customConfig: {}
+    customConfig: {
+      connectionPollInterval: 500,
+      maxConnectionRetries: chromeConnectionRetries()
+    }
   };
 
   if (chromePath) {
@@ -1008,6 +1199,7 @@ async function extractDramaVideoUris(url, options = {}) {
   // extractions skip the challenge entirely.
   if (userDataDir) {
     fs.mkdirSync(userDataDir, { recursive: true });
+    await killStaleProfileChrome(userDataDir);
     clearProfileLocks(userDataDir);
     connectOptions.customConfig.userDataDir = userDataDir;
   }
@@ -1022,13 +1214,20 @@ async function extractDramaVideoUris(url, options = {}) {
   let browser;
   let page;
 
+  const launchStarted = Date.now();
   try {
     ({ page, browser } = await connect(connectOptions));
+    logEvent('browser_launch', { userDataDir, outcome: 'ok', durationMs: Date.now() - launchStarted });
   } catch (err) {
+    logEvent('browser_launch', { userDataDir, outcome: 'error', reason: err.message, durationMs: Date.now() - launchStarted });
     // A corrupt or locked profile must never permanently break the service, so
     // fall back to a throwaway one. The only cost is re-solving the challenge.
     if (!connectOptions.customConfig.userDataDir) throw launchError(err, chromePath);
 
+    // A launch that timed out can leave its Chrome running on the profile. Stop it
+    // before starting another, or two browsers end up running side by side.
+    await killStaleProfileChrome(connectOptions.customConfig.userDataDir);
+    logEvent('browser_profile_fallback', { userDataDir: connectOptions.customConfig.userDataDir, reason: err.message });
     onProgress({
       stage: 'profile_reset',
       message: `Chrome could not use the saved profile (${err.message}). Retrying with a fresh one...`
@@ -1037,6 +1236,7 @@ async function extractDramaVideoUris(url, options = {}) {
     delete connectOptions.customConfig.userDataDir;
     try {
       ({ page, browser } = await connect(connectOptions));
+      logEvent('browser_launch', { outcome: 'ok', reason: 'fresh_profile', durationMs: Date.now() - launchStarted });
     } catch (retryErr) {
       throw launchError(retryErr, chromePath);
     }
@@ -1222,6 +1422,9 @@ async function extractDramaVideoUris(url, options = {}) {
 module.exports = {
   extractDramaVideoUris,
   clearProfileLocks,
+  waitForChallenge,
+  killStaleProfileChrome,
+  chromeConnectionRetries,
   getBrowserCandidates,
   getChromeExecutablePath,
   cleanTitle,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from sqlalchemy import or_, select, update
@@ -29,8 +30,10 @@ from app.models import (
     Series,
     SeriesRequest,
 )
-from app.workers.queue import JobCanceled, JobContext
+from app.workers.queue import JobCanceled, JobContext, enqueue
 
+# Dramafren's provider namespaces. Keep in step with `PROVIDERS` in
+# `downloader/src/discovery.js`.
 PROVIDERS = {
     "reelshort",
     "dramabox",
@@ -41,6 +44,17 @@ PROVIDERS = {
     "flickreels",
     "radreel",
     "stardusttv",
+    "idrama",
+    "flextv",
+    "starshort",
+    "kalostv",
+    "dramabite",
+    "shotshort",
+    "dramapops",
+    "microdrama",
+    "shortwave",
+    "moboreels",
+    "reelfren",
 }
 SOURCE_HOSTS = {"dramafren.org", "www.dramafren.org"} | {f"{p}.dramafren.org" for p in PROVIDERS}
 
@@ -190,6 +204,12 @@ def explicit_language(url: str | None) -> str | None:
 # in `downloader/src/discovery.js`.
 PROVIDER_HOST_ALIASES = {"mydramawave.com": "dramawave"}
 
+# Reelfren's own site names the platform it mirrors in `/drama/{subprovider}/{id}`. A platform
+# Dramafren publishes under its own namespace maps to it; anything else is Reelfren's. Keep in
+# step with `REELFREN_HOSTS` in `downloader/src/discovery.js`.
+REELFREN_HOSTS = {"reelfren.net", "www.reelfren.net"}
+REELFREN_DRAMA_PATH = re.compile(r"/drama/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/?")
+
 # The id-only watch pages the catalogue emits (`WATCH_URL_TEMPLATE` and NetShort's
 # `watch_url_for` in `catalogue/app/sources/`), on the platform's own host. The whole final
 # segment must be the provider's id in the provider's own id shape. GoodShort is absent on
@@ -228,6 +248,12 @@ def provider_edition(url: str | None) -> tuple[str, str] | None:
         host = (parsed.hostname or "").lower()
     except ValueError:
         return None
+    if host in REELFREN_HOSTS:
+        found = REELFREN_DRAMA_PATH.fullmatch(parsed.path)
+        if not found:
+            return None
+        sub = found.group(1).lower()
+        return (sub if sub in PROVIDERS else "reelfren"), found.group(2)
     provider = next(
         (
             name
@@ -256,6 +282,178 @@ def provider_edition(url: str | None) -> tuple[str, str] | None:
         if found:
             return provider, found.group(1).lower()
     return None
+
+
+# Providers whose platform id is the id Dramafren's `?page=watch&id={id}` takes, so a known id
+# builds the watch page without searching. Each id must have the provider's own shape.
+DIRECT_WATCH_PROVIDERS = {"reelshort", "dramabox", "netshort", "dramawave", "goodshort"}
+DIRECT_ID_SHAPES = {
+    "reelshort": re.compile(r"[0-9a-f]{24}", re.I),
+    "dramabox": re.compile(r"\d{6,25}"),
+    "netshort": re.compile(r"\d{15,25}"),
+    "dramawave": re.compile(r"[A-Za-z0-9_-]{1,64}"),
+    "goodshort": re.compile(r"\d{6,25}"),
+}
+_DRAMADEX_POSTER = re.compile(r"/api/library/dramadex/titles/(\d+)/poster")
+DEFAULT_LANGUAGES = ("es", "en")
+
+
+def _direct_id(provider: str, external_id: str | None) -> str | None:
+    shape = DIRECT_ID_SHAPES.get(provider)
+    value = (external_id or "").strip()
+    return value if shape and value and shape.fullmatch(value) else None
+
+
+def _direct_edition(url: str | None) -> tuple[str, str] | None:
+    """(provider, id) when `url` alone names a Dramafren watch page, else None.
+
+    A `<provider>.dramafren.org` link with `?id=` is one already. A platform link counts only
+    for `DIRECT_WATCH_PROVIDERS`, and only when its id has that provider's shape.
+    """
+    edition = provider_edition(url)
+    if edition is None:
+        return None
+    provider, external_id = edition
+    host = (urlsplit(url or "").hostname or "").lower()
+    if host == f"{provider}.dramafren.org":
+        return edition
+    if provider in DIRECT_WATCH_PROVIDERS:
+        clean = _direct_id(provider, external_id)
+        return (provider, clean) if clean else None
+    return None
+
+
+def _preferred_languages(languages: list[str] | None) -> list[str]:
+    found = [tag for tag in (_language_tag(v) for v in languages or DEFAULT_LANGUAGES) if tag]
+    return list(dict.fromkeys(found)) or list(DEFAULT_LANGUAGES)
+
+
+def _studio_edition(studio: Any) -> tuple[str, str] | None:
+    """(provider, id) for one DramaDex studio link, when it names a clean direct-watch id."""
+    if studio.key == "imdb" or studio.delisted_at:
+        return None
+    if studio.key in DIRECT_WATCH_PROVIDERS:
+        clean = _direct_id(studio.key, studio.external_id)
+        if clean:
+            return studio.key, clean
+    return _direct_edition(studio.watch_url) if studio.watch_url else None
+
+
+def _same_url(a: str | None, b: str | None) -> bool:
+    """Exact URL identity, ignoring only surrounding space, host case, fragment and a
+    trailing slash. Never a similarity: a different path or query is a different page."""
+    try:
+        left, right = (urlsplit((v or "").strip()) for v in (a, b))
+        if not left.hostname or not right.hostname:
+            return False
+        # `.port` raises on a malformed port; a URL that cannot be read matches nothing.
+        return (
+            left.scheme.lower() == right.scheme.lower()
+            and left.hostname.lower() == right.hostname.lower()
+            and left.port == right.port
+            and left.path.rstrip("/") == right.path.rstrip("/")
+            and left.query == right.query
+        )
+    except ValueError:
+        return False
+
+
+def _catalogue_title_id(row: SeriesRequest) -> int | None:
+    found = _DRAMADEX_POSTER.fullmatch((row.poster_url or "").strip())
+    if found:
+        return int(found.group(1))
+    stored = str((row.external_ids or {}).get("dramadex") or "").strip()
+    return int(stored) if stored.isdigit() else None
+
+
+async def _catalogue_edition(session: AsyncSession, row: SeriesRequest) -> tuple[str, str] | None:
+    """(provider, id) from the DramaDex title the request was made from, when it has one.
+
+    The title is identified only by an exact id (the request's poster proxy URL or a stored
+    `dramadex` id) or, failing that, by a DramaDex studio whose `watch_url` is exactly the
+    request's own link — never by a title found by name.
+
+    With a request link, only the studio whose `watch_url` is exactly that link counts: never
+    an older sibling studio or another provider. Without one, the title must offer a single
+    unambiguous direct-watch edition; several distinct providers or ids answer None.
+    """
+    title_id = _catalogue_title_id(row)
+    if title_id is None and not row.source_url:
+        return None
+    from app.services import dramadex
+
+    client = await dramadex.try_client(session)
+    if client is None:
+        return None
+    if title_id is None:
+        return await _edition_by_watch_url(client, row)
+    try:
+        title = await client.title(title_id)
+    except (AppError, httpx.HTTPError):
+        return None
+    if title is None:
+        return None
+    if row.source_url:
+        studios = [s for s in title.studios if _same_url(s.watch_url, row.source_url)]
+    else:
+        studios = list(title.studios)
+    found = {e for e in map(_studio_edition, studios) if e}
+    return found.pop() if len(found) == 1 else None
+
+
+async def _edition_by_watch_url(client: Any, row: SeriesRequest) -> tuple[str, str] | None:
+    """The edition of the one DramaDex studio whose `watch_url` is exactly `row.source_url`.
+
+    The title search only narrows the rows to inspect; a row counts solely by that exact link.
+    Several distinct editions behind the same link is ambiguous, and answers None.
+    """
+    try:
+        page = await client.search(query=row.title, limit=20)
+    except (AppError, httpx.HTTPError):
+        return None
+    found = {
+        edition
+        for title in page.items
+        for studio in title.studios
+        if _same_url(studio.watch_url, row.source_url)
+        and (edition := _studio_edition(studio)) is not None
+    }
+    return found.pop() if len(found) == 1 else None
+
+
+async def resolve_direct_candidates(
+    session: AsyncSession, row: SeriesRequest, languages: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Dramafren watch pages built from an id the request already names, one per language.
+
+    Tries the request's own link first (no network), then the DramaDex title it came from.
+    Returns [] when no clean provider id is known, so the caller falls back to searching.
+    A language the request's link names outright (`?lang=pt-BR`) is the only one built: the
+    search's default preferences never substitute another language for it.
+    """
+    edition = _direct_edition(row.source_url) or await _catalogue_edition(session, row)
+    if edition is None:
+        return []
+    provider, external_id = edition
+    explicit = explicit_language(row.source_url)
+    wanted = [explicit] if explicit is not None else _preferred_languages(languages)
+    return [
+        {
+            "title": row.title,
+            "url": validate_source(
+                f"https://{provider}.dramafren.org/index.php?"
+                + urlencode({"page": "watch", "id": external_id, "lang": lang})
+            ),
+            "provider": provider,
+            "language": lang,
+            "externalId": external_id,
+            "episodes": None,
+            "idMatch": True,
+            "titleMatch": True,
+            "directFromCatalogue": True,
+        }
+        for lang in wanted
+    ]
 
 
 def _digest(path: Path) -> str:
@@ -350,34 +548,78 @@ def _engine_failure(event: dict[str, Any]) -> str:
     return f"{phase}: {detail}" if detail else "Source operation failed; retry available"
 
 
+class EngineTimeout(AppError):
+    """The engine's stream outlived the caller's overall limit."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(
+            "REMOTE_IMPORT_FAILED",
+            f"Download engine did not finish within {round(seconds)}s",
+            504,
+        )
+
+
 async def engine_events(
     ctx: JobContext,
     operation: str,
     body: dict[str, Any],
+    overall_timeout: float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
+    """Events from one engine operation. Raises `AppError` on an engine error event, with
+    the event itself as `details["engineEvent"]` so callers can tell failures apart.
+
+    `overall_timeout` bounds the whole stream by a deadline, not each read: the engine's 15 s
+    SSE keepalives would reset a per-read timeout forever.
+    """
     settings = get_settings()
     if not settings.downloader_key:
         raise AppError("SOURCE_NOT_CONFIGURED", "Download engine is not configured", 409)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, read=60)) as client:
-        async with client.stream(
-            "POST",
-            f"{settings.downloader_url.rstrip('/')}/api/{operation}",
-            headers={"X-Worker-Key": settings.downloader_key},
-            json=body,
-        ) as response:
-            if response.status_code != 200:
-                raise AppError("REMOTE_IMPORT_FAILED", "Download engine refused the operation", 502)
-            async for line in response.aiter_lines():
-                if ctx.cancelled():
-                    raise JobCanceled
-                if not line.startswith("data: "):
-                    continue
-                event = json.loads(line[6:])
-                if event.get("kind") == "error":
-                    raise AppError(
-                        "REMOTE_IMPORT_FAILED", _engine_failure(event), 502
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + overall_timeout if overall_timeout else None
+    async with (
+        httpx.AsyncClient(timeout=httpx.Timeout(60, read=60)) as client,
+        contextlib.AsyncExitStack() as stack,
+    ):
+        # The deadline covers connecting and the response headers too, not only the body: an
+        # engine that stalls before answering must fail as EngineTimeout, not 60 s later as an
+        # HTTPX timeout. It is applied per await rather than around the whole generator, whose
+        # body is suspended at each `yield` while the consumer's code runs.
+        try:
+            async with asyncio.timeout_at(deadline):
+                response = await stack.enter_async_context(
+                    client.stream(
+                        "POST",
+                        f"{settings.downloader_url.rstrip('/')}/api/{operation}",
+                        headers={"X-Worker-Key": settings.downloader_key},
+                        json=body,
                     )
-                yield event
+                )
+        except TimeoutError:
+            raise EngineTimeout(overall_timeout or 0) from None
+        if response.status_code != 200:
+            raise AppError("REMOTE_IMPORT_FAILED", "Download engine refused the operation", 502)
+        lines = response.aiter_lines()
+        while True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    line = await anext(lines)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise EngineTimeout(overall_timeout or 0) from None
+            if ctx.cancelled():
+                raise JobCanceled
+            if not line.startswith("data: "):
+                continue
+            event = json.loads(line[6:])
+            if event.get("kind") == "error":
+                raise AppError(
+                    "REMOTE_IMPORT_FAILED",
+                    _engine_failure(event),
+                    502,
+                    {"engineEvent": event},
+                )
+            yield event
 
 
 async def fulfil_matching_requests(
@@ -617,28 +859,42 @@ async def handle_download_series(ctx: JobContext) -> None:
             raise JobCanceled
     await ctx.progress(1, "Extracting episodes")
     done: dict[str, Any] | None = None
-    async for event in engine_events(ctx, "acquire", {"url": url, "jobId": job_id}):
-        if event.get("kind") == "complete":
-            done = event
-        else:
-            previous = ctx.job.payload.get("acquisition", {})
-            details = {
-                **previous,
-                **{k: v for k, v in event.items() if k not in {"kind", "message"}},
+    # A watch page built from a catalogue id may not exist on Dramafren, or not in the first
+    # language: try the other direct languages, then hand over to a real search.
+    direct = bool(payload.get("directFromCatalogue"))
+    urls = [url]
+    if direct:
+        urls += [
+            fallback
+            for fallback in (validate_source(str(u)) for u in payload.get("fallbackUrls") or [])
+            if fallback not in urls
+        ]
+    for index, attempt in enumerate(urls):
+        if index:
+            language = explicit_language(attempt)
+            ctx.job.payload = {
+                **ctx.job.payload,
+                "url": attempt,
+                "language": language,
+                "acquisition": {"stage": "extracting", "directFallback": index},
             }
-            details["stage"] = "downloading" if event.get("episodesTotal") else "extracting"
-            ctx.job.payload = {**ctx.job.payload, "acquisition": details}
-            total = max(1, int(details.get("episodesTotal") or 1))
-            completed = int(details.get("episodesCompleted") or 0)
-            fraction = (
-                float(details.get("currentEpisodePercent") or 0) / 100
-                if event.get("stage") not in {"episode_done", "episode_skipped", "all_done"}
-                else 0
+            payload = ctx.job.payload
+            await ctx.log(
+                LogLevel.INFO,
+                f"Direct source page missing; trying {language or 'next'} edition",
             )
-            await ctx.progress(
-                min(85, 5 + 80 * (completed + min(fraction, 0.99)) / total),
-                str(event.get("message") or "Downloading episodes")[:500],
-            )
+            await ctx.progress(1, f"Trying direct source: {language or 'next edition'}")
+        try:
+            done = await _acquire(ctx, attempt, job_id)
+        except AppError as exc:
+            if not direct or not _direct_page_missing(exc):
+                raise
+            if index + 1 < len(urls):
+                continue
+            await _queue_fallback_search(ctx, payload)
+            raise
+        url = attempt
+        break
     if done is None or not done.get("cleanTitle"):
         raise AppError("REMOTE_IMPORT_FAILED", "Download ended without confirmation", 502)
     title = str(done["cleanTitle"])
@@ -762,3 +1018,82 @@ async def handle_download_series(ctx: JobContext) -> None:
         },
     }
     await ctx.progress(100, "Download imported into library")
+
+
+async def _acquire(ctx: JobContext, url: str, job_id: str) -> dict[str, Any] | None:
+    """Runs one engine acquisition, mirroring its progress; returns the completion event."""
+    done: dict[str, Any] | None = None
+    async for event in engine_events(ctx, "acquire", {"url": url, "jobId": job_id}):
+        if event.get("kind") == "complete":
+            done = event
+        else:
+            previous = ctx.job.payload.get("acquisition", {})
+            details = {
+                **previous,
+                **{k: v for k, v in event.items() if k not in {"kind", "message"}},
+            }
+            details["stage"] = "downloading" if event.get("episodesTotal") else "extracting"
+            ctx.job.payload = {**ctx.job.payload, "acquisition": details}
+            total = max(1, int(details.get("episodesTotal") or 1))
+            completed = int(details.get("episodesCompleted") or 0)
+            fraction = (
+                float(details.get("currentEpisodePercent") or 0) / 100
+                if event.get("stage") not in {"episode_done", "episode_skipped", "all_done"}
+                else 0
+            )
+            await ctx.progress(
+                min(85, 5 + 80 * (completed + min(fraction, 0.99)) / total),
+                str(event.get("message") or "Downloading episodes")[:500],
+            )
+    return done
+
+
+def _direct_page_missing(exc: AppError) -> bool:
+    """Whether the engine said the page is absent, not that it could not reach it.
+
+    A Cloudflare challenge (`provider_access`) or a timeout says nothing about the page, and
+    must surface as itself rather than trigger a search.
+    """
+    event = exc.details.get("engineEvent") if isinstance(exc.details, dict) else None
+    if not isinstance(event, dict):
+        return False
+    reason = event.get("reason")
+    return reason == "no_playable_episodes" or (
+        reason == "provider_http" and event.get("httpStatus") in {404, 410}
+    )
+
+
+async def _queue_fallback_search(ctx: JobContext, payload: dict[str, Any]) -> None:
+    """Queues one real Dramafren search for the request after every direct page failed."""
+    request_id = payload.get("requestId")
+    if not request_id or payload.get("fallbackSearchQueued"):
+        return
+    row = await ctx.session.get(SeriesRequest, request_id, populate_existing=True)
+    if row is None or row.status != RequestStatus.APPROVED:
+        await ctx.session.commit()
+        return
+    search = await enqueue(
+        ctx.session,
+        JobType.FIND_SOURCE,
+        {
+            "requestId": row.id,
+            "title": row.title,
+            "sourceUrl": row.source_url,
+            "languages": payload.get("languages") or list(DEFAULT_LANGUAGES),
+            "reviewBeforeDownload": payload.get("reviewBeforeDownload", True),
+            "forceSearch": True,
+            "acquisition": {"stage": "searching"},
+        },
+        created_by_id=ctx.job.created_by_id,
+    )
+    search.max_attempts = 1
+    ctx.job.payload = {
+        **ctx.job.payload,
+        "fallbackSearchQueued": True,
+        "fallbackSearchJobId": search.id,
+    }
+    await ctx.session.commit()
+    await ctx.log(
+        LogLevel.WARNING,
+        "No direct Dramafren page for the catalogue id; queued a Dramafren search instead",
+    )

@@ -11,6 +11,7 @@ const { downloadDramaEpisodes } = require('./src/downloader');
 const { validateWatchUrl, isFreedramaUrl, parseFreedramaUrl } = require('./src/discovery');
 const freedrama = require('./src/freedrama');
 const { createProgressReporter } = require('./src/progress');
+const { logEvent } = require('./src/log');
 
 const PORT = Number(process.env.PORT) || 3000;
 // Bind to loopback by default. Containers set HOST=0.0.0.0 explicitly, so a
@@ -331,6 +332,9 @@ async function handleAcquire(req, res) {
   const stream = startEventStream(req, res);
   const report = createProgressReporter(data => stream.send('progress', data));
   let phase = 'extracting';
+  const started = Date.now();
+  const jobId = payload.jobId;
+  logEvent('acquire_start', { jobId, host: new URL(payload.url).hostname });
   try {
     if (isFreedramaUrl(payload.url)) {
       // A title whose own source is freedrama.ai (BlinkDrama, Melolo). Dramafren is not touched.
@@ -372,8 +376,12 @@ async function handleAcquire(req, res) {
       failedCount: summary.failedCount + (result.episodes || []).filter(e => !e.uri).length,
       downloadedCount: summary.downloadedCount, episodesTotal: result.totalEpisodes || summary.total
     });
+    logEvent('acquire_end', { jobId, outcome: stream.signal.aborted ? 'cancelled' : 'complete', durationMs: Date.now() - started });
   } catch (err) {
-    if (!stream.signal.aborted) stream.send('error', { kind: 'error', phase, ...acquisitionFailure(err, phase) });
+    const failure = acquisitionFailure(err, phase);
+    logEvent('acquire_end', { jobId, stage: phase, outcome: stream.signal.aborted ? 'cancelled' : 'error',
+      reason: failure.reason, durationMs: Date.now() - started });
+    if (!stream.signal.aborted) stream.send('error', { kind: 'error', phase, ...failure });
   } finally {
     extractionInFlight = false;
     stream.close();
@@ -397,16 +405,26 @@ async function handleDiscover(req, res) {
     return;
   }
   if (extractionInFlight) return sendJson(res,409,{error:'Worker busy'});
+  // Both optional: the job id only labels log lines, and the duration defaults to
+  // DISCOVERY_MAX_DURATION_MS inside discovery.
+  const jobId = /^[a-f0-9]{32}$/.test(payload.jobId || '') ? payload.jobId : undefined;
+  const maxDurationMs = Number.isFinite(payload.maxDurationMs) && payload.maxDurationMs > 0
+    ? Math.min(3_600_000, Math.max(1000, payload.maxDurationMs)) : undefined;
   extractionInFlight=true;
   const stream=startEventStream(req,res);
+  const started=Date.now();
+  logEvent('discover_start',{jobId});
   try {
     const result=await extractDramaVideoUris('https://dramafren.org/', {
       signal:stream.signal,
       onProgress: p => stream.send('progress',{kind:'progress',stage:'searching',provider:p.provider,language:p.language,message:p.message}),
-      discovery:{query:payload.query,sourceUrl:payload.sourceUrl,languages:payload.languages || ['es','en']}
+      discovery:{query:payload.query,sourceUrl:payload.sourceUrl,languages:payload.languages || ['es','en'],jobId,maxDurationMs}
     });
-    stream.send('complete',{kind:'complete',...result});
+    stream.send('complete',{kind:'complete',...result,timedOut:Boolean(result.timedOut)});
+    logEvent('discover_end',{jobId,outcome:result.timedOut ? 'timed_out' : 'complete',durationMs:Date.now()-started,
+      candidatesCount:result.candidates?.length || 0,errorsCount:result.errors?.length || 0,timedOut:Boolean(result.timedOut)});
   } catch (err) {
+    logEvent('discover_end',{jobId,outcome:stream.signal.aborted ? 'cancelled' : 'error',reason:err.message,durationMs:Date.now()-started});
     if (!stream.signal.aborted) stream.send('error',{kind:'error',message:'Search failed.'});
   } finally {extractionInFlight=false;stream.close();}
 }
