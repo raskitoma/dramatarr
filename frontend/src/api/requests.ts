@@ -50,6 +50,8 @@ export interface RequestIds {
   wikipediaLang?: string | null
   wikipediaTitle?: string | null
   wikidataId?: string | null
+  /** The DramaDex title a card was built from; echoed back so acquisition reads that title. */
+  dramadexId?: string | null
 }
 
 export interface RequestCandidate {

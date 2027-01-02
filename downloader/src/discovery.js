@@ -1,5 +1,7 @@
 'use strict';
 
+const { logEvent } = require('./log');
+
 // These are provider namespaces published by Dramafren, not arbitrary user-supplied hosts.
 const PROVIDERS = ['reelshort', 'dramabox', 'goodshort', 'dramawave', 'netshort', 'shortmax', 'flickreels', 'radreel', 'stardusttv', 'idrama', 'flextv', 'starshort', 'kalostv', 'dramabite', 'shotshort', 'dramapops', 'microdrama', 'shortwave', 'moboreels', 'reelfren'];
 const HOSTS = new Set(['dramafren.org', 'www.dramafren.org', ...PROVIDERS.map(p => `${p}.dramafren.org`)]);
@@ -45,9 +47,18 @@ function validateWatchUrl(raw) {
   }
   return url;
 }
+// Reelfren's own site. `/drama/{subprovider}/{id}` names the platform it mirrors; a platform
+// Dramafren publishes under its own namespace is searched there, anything else on Reelfren's.
+const REELFREN_HOSTS = new Set(['reelfren.net', 'www.reelfren.net']);
+const REELFREN_DRAMA_PATH = /^\/drama\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)\/?$/;
 function sourceProvider(raw) {
   try {
-    const host = new URL(raw).hostname;
+    const url = new URL(raw);
+    const host = url.hostname;
+    if (REELFREN_HOSTS.has(host)) {
+      const sub = REELFREN_DRAMA_PATH.exec(url.pathname)?.[1].toLowerCase();
+      return sub && PROVIDERS.includes(sub) ? sub : 'reelfren';
+    }
     if (host === 'mydramawave.com' || host.endsWith('.mydramawave.com')) return 'dramawave';
     return PROVIDERS.find(p => host === `${p}.dramafren.org` || host === `${p}.com` || host.endsWith(`.${p}.com`)) || null;
   } catch { return null; }
@@ -82,10 +93,42 @@ function classifyCandidates(rows, query, sourceUrl) {
   return [...unique.values()].sort((a,b) => Number(b.idMatch)-Number(a.idMatch) || Number(b.titleMatch)-Number(a.titleMatch));
 }
 
-const DISCOVERY_TIMEOUT = 90_000;
 const RESULT_LINK = 'a[href*="page=detail"],a[href*="page=watch"],a[href*="/watch/"]';
 
-async function navigateDiscovery(page, url, readySelector) {
+// Discovery gives up on one provider step long before the generic extraction limits: a
+// provider that cannot load its search page in this time is skipped, not waited on.
+function envMs(name, fallback, min, max) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.min(max, Math.max(min, value)) : fallback;
+}
+function positive(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : undefined;
+}
+function discoveryLimits(options = {}) {
+  return {
+    challengeTimeoutMs: positive(options.challengeTimeoutMs) || envMs('DISCOVERY_CHALLENGE_TIMEOUT_MS', 35_000, 5_000, 180_000),
+    navTimeoutMs: positive(options.navTimeoutMs) || envMs('DISCOVERY_NAV_TIMEOUT_MS', 45_000, 5_000, 180_000),
+    maxDurationMs: positive(options.maxDurationMs) || envMs('DISCOVERY_MAX_DURATION_MS', 600_000, 30_000, 3_600_000),
+    maxReloads: Math.round(positive(options.maxReloads)
+      || envMs('DISCOVERY_CHALLENGE_MAX_RELOADS', 0, 1, 20)
+      || envMs('CHALLENGE_MAX_RELOADS', 3, 1, 20)),
+  };
+}
+
+// Failures that say the provider itself is unreachable for now; trying its other languages
+// would only repeat them.
+function providerFailure(err) {
+  const message = String(err?.message || '');
+  if (/ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED|ENOTFOUND/.test(message)) return 'dns';
+  if (err?.code === 'challenge_loop' || /challenge looped/i.test(message)) return 'challenge_loop';
+  if (err?.code === 'blocked' || /block page/i.test(message)) return 'blocked';
+  if (err?.code === 'challenge_timeout' || /challenge/i.test(message)) return 'challenge';
+  if (/\bHTTP 5\d\d\b/.test(message)) return 'http_5xx';
+  return null;
+}
+
+async function navigateDiscovery(page, url, readySelector, timeout = discoveryLimits().navTimeoutMs) {
   let response;
   const readiness = new AbortController();
   const remember = candidate => {
@@ -95,12 +138,12 @@ async function navigateDiscovery(page, url, readySelector) {
   };
   page.on('response', remember);
   try {
-    const navigation = page.goto(url.href, {waitUntil:'domcontentloaded', timeout:DISCOVERY_TIMEOUT});
+    const navigation = page.goto(url.href, {waitUntil:'domcontentloaded', timeout});
     // Child frames can stall the lifecycle. Only accept early readiness after the requested
     // main document has received a successful response and contains the expected content.
     const content = page.waitForFunction(({href, selector}) =>
       location.href === href && Boolean(document.querySelector(selector)),
-    {timeout:DISCOVERY_TIMEOUT, signal:readiness.signal}, {href:url.href, selector:readySelector})
+    {timeout, signal:readiness.signal}, {href:url.href, selector:readySelector})
       .then(handle => {
         void handle.dispose();
         if (response?.ok() && response.url() === url.href) return response;
@@ -118,13 +161,13 @@ async function navigateDiscovery(page, url, readySelector) {
   }
 }
 
-async function waitForSearchOutcome(page) {
+async function waitForSearchOutcome(page, timeout = discoveryLimits().navTimeoutMs) {
   const handle = await page.waitForFunction(selector => {
     if (document.querySelector(selector)) return 'results';
     const text = document.body?.innerText || '';
     return /no results found|no dramas found|no search results|no se encontraron resultados|nenhum resultado encontrado/i.test(text)
       ? 'empty' : false;
-  }, {timeout:DISCOVERY_TIMEOUT}, RESULT_LINK);
+  }, {timeout}, RESULT_LINK);
   try {
     return await handle.jsonValue();
   } finally {
@@ -132,28 +175,74 @@ async function waitForSearchOutcome(page) {
   }
 }
 
+function searchSummary(state, options, timedOut) {
+  const { query, sourceUrl, languages = ['es','en'] } = options;
+  return {candidates:classifyCandidates(state.rows,query,sourceUrl),errors:[...state.errors],provider:sourceProvider(sourceUrl),
+    languages:[...new Set(languages)].slice(0,5),availableLanguages:state.availableLanguages,perLanguageLimit:10,timedOut};
+}
+
+const EXPIRED = Symbol('expired');
+/**
+ * Searches the source's provider (or every provider) under one overall deadline. When the
+ * deadline passes the search stops where it is and returns what it found, with `timedOut`.
+ */
 async function searchWithPage(page, options, waitForChallenge) {
-  const { query, sourceUrl, languages = ['es','en'], signal, onProgress = () => {} } = options;
+  const limits = discoveryLimits(options);
+  const callerSignal = options.signal;
+  const expiry = new AbortController();
+  const signal = callerSignal ? AbortSignal.any([callerSignal, expiry.signal]) : expiry.signal;
+  const state = {rows:[], errors:[], availableLanguages:{}};
+  const deadline = Date.now() + limits.maxDurationMs;
+  let timer;
+  const expired = new Promise(resolve => {
+    timer = setTimeout(() => { expiry.abort(); resolve(EXPIRED); }, limits.maxDurationMs);
+  });
+  const run = runSearch(page, {...options, signal}, waitForChallenge, {state, limits, deadline});
+  run.catch(() => {}); // an abandoned run rejects once its page is torn down
+  try {
+    if (await Promise.race([run, expired]) !== EXPIRED) return searchSummary(state, options, false);
+  } catch (err) {
+    // The loop's own deadline check can run a moment before the timer fires.
+    if (callerSignal?.aborted || !(expiry.signal.aborted || Date.now() >= deadline)) throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  const seconds = Math.round(limits.maxDurationMs / 1000);
+  state.errors.push({provider:'discovery', language:'all', error:`Search exceeded overall time limit (${seconds}s)`});
+  const result = searchSummary(state, options, true);
+  logEvent('discovery_overall_timeout', {jobId:options.jobId, outcome:'timed_out', durationMs:limits.maxDurationMs,
+    candidatesCount:result.candidates.length, errorsCount:result.errors.length, timedOut:true});
+  return result;
+}
+
+async function runSearch(page, options, waitForChallenge, {state, limits, deadline}) {
+  const { query, sourceUrl, languages = ['es','en'], signal, onProgress = () => {}, jobId } = options;
   const provider = sourceProvider(sourceUrl);
   const providers = provider ? [provider] : PROVIDERS;
-  const rows = [], errors = [], availableLanguages = {};
+  const { rows, errors, availableLanguages } = state;
+  // Every step waits at most its own limit, and never past the overall deadline.
+  const within = ms => Math.max(1000, Math.min(ms, deadline - Date.now()));
+  const clearChallenge = () => waitForChallenge(page, within(limits.challengeTimeoutMs), onProgress,
+    {maxReloads:limits.maxReloads, signal});
   const languageList = [...new Set(languages)].slice(0,5);
   if (!query || String(query).length > 300 || !languageList.length || languageList.some(l => !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})?$/.test(l))) throw new Error('Invalid search or language.');
   for (const p of providers) {
-    for (const lang of languageList) {
-      if (signal?.aborted) throw new Error('Cancelled.');
+    for (const [langIndex, lang] of languageList.entries()) {
+      if (signal?.aborted || Date.now() >= deadline) throw new Error('Cancelled.');
       onProgress({stage:'searching', provider:p, language:lang, message:`Searching ${p}: ${lang}`});
+      logEvent('discovery_search_start', {jobId, provider:p, language:lang});
+      const stepStarted = Date.now(), rowsBefore = rows.length;
       let step = 'Opening provider home';
       try {
         const home = new URL(`https://${p}.dramafren.org/index.php`);
         home.search = new URLSearchParams({page:'home',lang}).toString();
         const searchSelector = 'input[name="q"],input[name="query"],input[name="search"],input[name="keyword"],input[type="search"],input[placeholder*="Search"],input[placeholder*="search"]';
-        const response = await navigateDiscovery(page, home, searchSelector);
+        const response = await navigateDiscovery(page, home, searchSelector, within(limits.navTimeoutMs));
         if (response && response.status() >= 500) throw new Error(`HTTP ${response.status()}`);
         step = response?.headers()['cf-mitigated'] === 'challenge' ? 'Provider access challenge' : 'Checking provider access';
-        await waitForChallenge(page,90000,onProgress);
+        await clearChallenge();
         step = 'Reading provider search form';
-        await page.waitForSelector(searchSelector,{timeout:DISCOVERY_TIMEOUT});
+        await page.waitForSelector(searchSelector,{timeout:within(limits.navTimeoutMs)});
         // Read the site's real search form. Preserve hidden fields (provider/language/page),
         // use the site's declared query field and reject actions leaving the chosen origin.
         const search = await page.evaluate(() => {
@@ -167,17 +256,21 @@ async function searchWithPage(page, options, waitForChallenge) {
         if (!search || !search.name || search.method.toLowerCase() !== 'get') throw new Error('Search form is not supported');
         availableLanguages[p]=search.languages;
         const actualLang=search.languages.length ? resolveLanguage(lang,search.languages) : lang;
-        if (!actualLang) {errors.push({provider:p,language:lang,error:'Language not published or region is ambiguous'});continue;}
+        if (!actualLang) {
+          errors.push({provider:p,language:lang,error:'Language not published or region is ambiguous'});
+          logEvent('discovery_search_outcome', {jobId, provider:p, language:lang, outcome:'language_unavailable', durationMs:Date.now()-stepStarted});
+          continue;
+        }
         const url = new URL(search.action,home);
         if (url.origin !== home.origin) throw new Error('Unexpected search origin');
         for (const [k,v] of search.fields) url.searchParams.set(k,v);
         url.searchParams.set(search.name,query);
         url.searchParams.set('lang',actualLang);
         step = 'Loading search results';
-        await navigateDiscovery(page, url, RESULT_LINK);
-        await waitForChallenge(page,90000,onProgress);
+        await navigateDiscovery(page, url, RESULT_LINK, within(limits.navTimeoutMs));
+        await clearChallenge();
         step = 'Waiting for search results';
-        const outcome = await waitForSearchOutcome(page).catch(error => {
+        const outcome = await waitForSearchOutcome(page, within(limits.navTimeoutMs)).catch(error => {
           if (error.name !== 'TimeoutError') throw error;
           return 'unconfirmed';
         });
@@ -185,13 +278,24 @@ async function searchWithPage(page, options, waitForChallenge) {
           url:a.href, title:a.querySelector('[class*="title"],h2,h3,h4')?.textContent || a.querySelector('img')?.alt || a.title || a.innerText.replace(/\bWatch Now\b/gi,''),
           language:new URL(a.href).searchParams.get('lang') || document.documentElement.lang || 'und'
         })));
+        // Keep the watch links this page already shows before the direct lookup or any detail
+        // page: if the overall deadline fires during those, they still return as partial results.
+        const seen=new Set();
+        for (const item of found.slice(0,10)) {
+          if (!/page=watch|\/watch\//.test(item.url)) continue;
+          let candidateUrl;
+          try { candidateUrl=validateWatchUrl(item.url); } catch { continue; }
+          if (candidateUrl.origin !== home.origin || seen.has(candidateUrl.href)) continue;
+          seen.add(candidateUrl.href);
+          rows.push(item);
+        }
         if (search.direct && sourceProvider(sourceUrl) === p) {
           try {
             const direct=new URL(search.direct.action,home);
             if (direct.origin !== home.origin) throw new Error('Unexpected direct-lookup origin');
             if (search.direct.method.toLowerCase() === 'post') {
               await Promise.all([
-                page.waitForNavigation({waitUntil:'domcontentloaded',timeout:60000}),
+                page.waitForNavigation({waitUntil:'domcontentloaded',timeout:within(limits.navTimeoutMs)}),
                 page.evaluate(({action,sourceUrl,lang})=>{
                   const f=document.createElement('form');f.method='post';f.action=action;
                   for(const [name,value] of Object.entries({input_raw:sourceUrl,lang})) {
@@ -202,10 +306,10 @@ async function searchWithPage(page, options, waitForChallenge) {
               ]);
             } else {
               direct.searchParams.set('input_raw',sourceUrl);direct.searchParams.set('lang',actualLang);
-              await page.goto(direct.href,{waitUntil:'domcontentloaded',timeout:60000});
+              await page.goto(direct.href,{waitUntil:'domcontentloaded',timeout:within(limits.navTimeoutMs)});
             }
-            await waitForChallenge(page,90000,onProgress);
-            await page.waitForSelector('a[href*="page=watch"]',{timeout:20000});
+            await clearChallenge();
+            await page.waitForSelector('a[href*="page=watch"]',{timeout:within(20000)});
             const linked=await page.evaluate(() => ({title:document.querySelector('h1')?.textContent || document.title,
               watch:document.querySelector('a[href*="page=watch"]')?.href,
               episodes:new Set([...document.querySelectorAll('a[href*="page=watch"]')].map(a=>new URL(a.href).searchParams.get('ep'))).size}));
@@ -218,7 +322,6 @@ async function searchWithPage(page, options, waitForChallenge) {
         if (outcome === 'unconfirmed' && !found.length) {
           errors.push({provider:p,language:actualLang,error:'Search did not publish results or an explicit no-results message before the deadline'});
         }
-        const seen=new Set();
         for (const item of found.slice(0,10)) {
           const candidateUrl=validateWatchUrl(item.url);
           if (candidateUrl.origin !== home.origin || seen.has(candidateUrl.href)) continue;
@@ -226,9 +329,9 @@ async function searchWithPage(page, options, waitForChallenge) {
           if (candidateUrl.searchParams.get('page') === 'detail') {
             if (signal?.aborted) throw new Error('Cancelled.');
             step = 'Opening candidate details';
-            await navigateDiscovery(page, candidateUrl, 'a[href*="page=watch"]');
-            await waitForChallenge(page,90000,onProgress);
-            await page.waitForSelector('a[href*="page=watch"]',{timeout:20000});
+            await navigateDiscovery(page, candidateUrl, 'a[href*="page=watch"]', within(limits.navTimeoutMs));
+            await clearChallenge();
+            await page.waitForSelector('a[href*="page=watch"]',{timeout:within(20000)});
             const detail=await page.evaluate(() => {
               const links=[...document.querySelectorAll('a[href*="page=watch"]')];
               return {watch:links[0]?.href,title:document.querySelector('h1')?.textContent,
@@ -237,12 +340,23 @@ async function searchWithPage(page, options, waitForChallenge) {
             if (detail.watch) rows.push({...item,url:detail.watch,title:detail.title || item.title,episodes:detail.episodes});
           } else rows.push(item);
         }
+        logEvent('discovery_search_outcome', {jobId, provider:p, language:actualLang, outcome:'ok',
+          durationMs:Date.now()-stepStarted, candidatesCount:rows.length-rowsBefore});
       } catch (err) {
         if (signal?.aborted) throw err;
-        errors.push({provider:p,language:lang,error:`${step}: ${String(err.message)}`.slice(0,240)});
+        const reason = providerFailure(err);
+        const skipped = reason ? languageList.slice(langIndex + 1) : [];
+        const note = skipped.length ? `; skipped ${skipped.join(', ')}` : '';
+        errors.push({provider:p,language:lang,error:`${step}: ${String(err.message).slice(0,200)}`.slice(0,240-note.length)+note});
+        logEvent('discovery_search_outcome', {jobId, provider:p, language:lang, outcome:'error', reason:reason || step,
+          durationMs:Date.now()-stepStarted});
+        if (reason) {
+          if (skipped.length) logEvent('discovery_provider_skipped', {jobId, provider:p, language:skipped.join(','), reason});
+          break;
+        }
       }
     }
   }
-  return {candidates:classifyCandidates(rows,query,sourceUrl),errors,provider,languages:languageList,availableLanguages,perLanguageLimit:10};
+  return searchSummary(state, options, false);
 }
-module.exports = { PROVIDERS, validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery };
+module.exports = { PROVIDERS, validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery, discoveryLimits, providerFailure };

@@ -116,6 +116,10 @@ def _clean_ids(ids: DiscoveredIds) -> dict[str, Any]:
         out["wikipedia"] = ids.wikipedia_title
         if ids.wikipedia_lang:
             out["wikipediaLang"] = ids.wikipedia_lang
+    # Client-echoed, so only a DramaDex id's own shape (digits) is stored.
+    dramadex_id = (ids.dramadex_id or "").strip()
+    if dramadex_id.isdigit():
+        out["dramadex"] = dramadex_id
     return out
 
 
@@ -302,6 +306,7 @@ def _candidate_from(
         snippet=(found.synopsis or "")[:400],
         matched_person=person,
         matched_by_cast=by_cast or bool(person),
+        ids=DiscoveredIds(dramadex_id=str(found.id)),
     )
 
 
@@ -867,6 +872,7 @@ def _ids_of(row: SeriesRequest) -> DiscoveredIds:
         wikidata_id=extra.get("wikidata"),
         wikipedia_title=extra.get("wikipedia"),
         wikipedia_lang=extra.get("wikipediaLang"),
+        dramadex_id=extra.get("dramadex"),
     )
 
 

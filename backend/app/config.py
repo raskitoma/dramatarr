@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     download_staging_root: Path = Path("/incoming")
     downloader_url: str = "http://downloader:3000"
     downloader_key: str = ""
+    # Hard ceiling on one Dramafren search, keepalives included. The engine stops itself at
+    # DISCOVERY_MAX_DURATION_MS (10 min) and returns partial results; this catches the rest.
+    discovery_timeout_seconds: int = 900
     catalogue_url: str = ""
     catalogue_key: str = ""
 

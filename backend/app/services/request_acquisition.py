@@ -7,12 +7,15 @@ from typing import Any
 from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.errors import AppError
 from app.models import Job, JobStatus, JobType, RequestStatus, SeriesRequest
 from app.services.acquisition import (
     ROUTE_FREEDRAMA,
+    EngineTimeout,
     engine_events,
     provider_edition,
+    resolve_direct_candidates,
     source_route,
     validate_source,
 )
@@ -94,6 +97,9 @@ async def queue_search(
             "sourceUrl": row.source_url,
             "languages": preferred,
             "reviewBeforeDownload": review,
+            # An explicit refresh asks Dramafren again; rebuilding the same catalogue pages
+            # would only repeat the results the admin is refreshing away from.
+            **({"forceSearch": True} if refresh else {}),
             "acquisition": {"stage": "searching"},
         },
         created_by_id=created_by,
@@ -144,12 +150,68 @@ async def confirm_candidate(
             # Decided by the URL being downloaded: a freedrama.ai show page goes to FreeDrama,
             # everything else keeps the Dramafren path exactly as before.
             "route": source_route(url),
+            **_direct_extras(search, candidate, manual=True),
             "acquisition": {"stage": "queued"},
         },
         created_by_id=created_by,
     )
     job.max_attempts = 1
     return job
+
+
+def _direct_extras(
+    search: Job, candidate: dict[str, Any], *, manual: bool = False
+) -> dict[str, Any]:
+    """What a download of a catalogue-built page needs to fall back on: the preferences a
+    follow-up search would reuse and, for automatic acquisition only, the same page in the
+    search's other languages.
+
+    A `manual` confirmation is the admin choosing one language. Its page missing must not
+    turn into a download of another language nobody confirmed: it gets no other languages,
+    and its follow-up search always comes back for review.
+    """
+    if not candidate.get("directFromCatalogue"):
+        return {}
+    others = (
+        []
+        if manual
+        else [
+            validate_source(c["url"])
+            for c in search.payload.get("candidates", [])
+            if c.get("directFromCatalogue")
+            and c.get("url")
+            and c.get("url") != candidate.get("url")
+        ]
+    )
+    return {
+        "directFromCatalogue": True,
+        "fallbackUrls": others,
+        "languages": search.payload.get("languages") or ["es", "en"],
+        "reviewBeforeDownload": True
+        if manual
+        else search.payload.get("reviewBeforeDownload", True),
+    }
+
+
+async def _resolve_from_catalogue(ctx: JobContext, row: SeriesRequest) -> bool:
+    """Stores watch pages built from an id the request already names; False when none is known."""
+    payload = ctx.job.payload or {}
+    candidates = await resolve_direct_candidates(ctx.session, row, payload.get("languages"))
+    await ctx.session.commit()
+    if not candidates:
+        return False
+    ctx.job.payload = {
+        **ctx.job.payload,
+        "candidates": candidates,
+        "searchErrors": [],
+        "acquisition": {
+            "stage": "awaiting_review",
+            "candidatesCount": len(candidates),
+            "resolution": "catalogue_direct",
+        },
+    }
+    await ctx.progress(100, "Resolved direct source from catalogue")
+    return True
 
 
 async def handle_find_source(ctx: JobContext) -> None:
@@ -159,37 +221,67 @@ async def handle_find_source(ctx: JobContext) -> None:
         raise JobCanceled
     # Release the read transaction before progress writes use the separate control session.
     await ctx.session.commit()
+    # FreeDrama titles keep their own resolution and profile; never build a Dramafren link.
+    if (
+        not payload.get("forceSearch")
+        and source_route(row.source_url) != ROUTE_FREEDRAMA
+        and await _resolve_from_catalogue(ctx, row)
+    ):
+        candidates = ctx.job.payload["candidates"]
+        if not payload.get("reviewBeforeDownload", True):
+            # Every candidate is the same provider id; the order is the preferred languages.
+            await _enqueue_download(
+                ctx, row.id, candidates[0], _direct_extras(ctx.job, candidates[0])
+            )
+        return
     result: dict[str, Any] | None = None
+    timeout = get_settings().discovery_timeout_seconds
     # A request whose own source is a freedrama.ai show page (BlinkDrama, Melolo) is routed to
     # FreeDrama: the engine answers with that exact title instead of searching Dramafren.
     route = source_route(row.source_url)
     searching = "Resolving FreeDrama source" if route == ROUTE_FREEDRAMA else "Searching Dramafren"
     ctx.job.payload = {**ctx.job.payload, "route": route}
     await ctx.progress(1, searching)
-    async for event in engine_events(
-        ctx,
-        "discover",
-        {
-            "query": row.title,
-            "sourceUrl": row.source_url,
-            "languages": payload.get("languages"),
-        },
-    ):
-        if event.get("kind") == "complete":
-            result = event
-        else:
-            ctx.job.payload = {
-                **ctx.job.payload,
-                "acquisition": {
-                    "stage": "searching",
-                    "provider": event.get("provider"),
-                    "language": event.get("language"),
-                },
-            }
-            await ctx.progress(10, str(event.get("message") or searching))
+    try:
+        async for event in engine_events(
+            ctx,
+            "discover",
+            {
+                "query": row.title,
+                "sourceUrl": row.source_url,
+                "languages": payload.get("languages"),
+                "jobId": ctx.job.id,
+            },
+            overall_timeout=timeout,
+        ):
+            if event.get("kind") == "complete":
+                result = event
+            else:
+                ctx.job.payload = {
+                    **ctx.job.payload,
+                    "acquisition": {
+                        "stage": "searching",
+                        "provider": event.get("provider"),
+                        "language": event.get("language"),
+                    },
+                }
+                await ctx.progress(10, str(event.get("message") or searching))
+    except EngineTimeout:
+        ctx.job.payload = {
+            **ctx.job.payload,
+            "acquisition": {"stage": "search_failed", "candidatesCount": 0, "timedOut": True},
+        }
+        await ctx.progress(
+            100,
+            "FreeDrama source resolution timed out"
+            if route == ROUTE_FREEDRAMA
+            else "Dramafren search timed out",
+        )
+        raise
     if result is None:
         raise AppError("REMOTE_IMPORT_FAILED", "Search ended without confirmation", 502)
     candidates = result.get("candidates") or []
+    timed_out = bool(result.get("timedOut"))
     if route == ROUTE_FREEDRAMA:
         # Only the very title the request names: same FreeDrama id, nothing found by title.
         wanted = provider_edition(row.source_url)
@@ -201,25 +293,34 @@ async def handle_find_source(ctx: JobContext) -> None:
             and provider_edition(c.get("url")) == wanted
         ]
     stage = "awaiting_review" if candidates else "no_match"
-    if result.get("errors") and not candidates:
+    if (result.get("errors") or timed_out) and not candidates:
         stage = "search_failed"
+    acquisition: dict[str, Any] = {"stage": stage, "candidatesCount": len(candidates)}
+    if timed_out:
+        acquisition["timedOut"] = True
     ctx.job.payload = {
         **ctx.job.payload,
         "candidates": candidates,
         "searchErrors": result.get("errors", []),
         "availableLanguages": result.get("availableLanguages", {}),
         "perLanguageLimit": result.get("perLanguageLimit", 10),
-        "acquisition": {"stage": stage, "candidatesCount": len(candidates)},
+        "acquisition": acquisition,
     }
     if stage == "search_failed":
         errors = result.get("errors") or []
-        first = errors[0]
+        first = errors[0] if errors else {"provider": "discovery", "error": "timed out"}
         detail = (
             f"{first.get('provider', '?')} / {first.get('language', '?')}: {first.get('error', '')}"
         )
-        await ctx.progress(100, "Dramafren search failed")
-        raise AppError("REMOTE_IMPORT_FAILED", f"Dramafren search failed ({detail[:350]})", 502)
-    await ctx.progress(100, "Review source results" if candidates else "No verified source found")
+        label = "FreeDrama" if route == ROUTE_FREEDRAMA else "Dramafren"
+        await ctx.progress(100, f"{label} search failed")
+        raise AppError("REMOTE_IMPORT_FAILED", f"{label} search failed ({detail[:350]})", 502)
+    if candidates and timed_out:
+        await ctx.progress(100, "Search time limit reached; review partial results")
+    else:
+        await ctx.progress(
+            100, "Review source results" if candidates else "No verified source found"
+        )
     # Never infer identity from a translated title. Automatic mode requires exactly one
     # matching provider-published id in the first available preferred language.
     if not payload.get("reviewBeforeDownload", True):
@@ -237,23 +338,33 @@ async def handle_find_source(ctx: JobContext) -> None:
                 )
             ]
             if len(exact) == 1:
-                row = await ctx.session.get(SeriesRequest, row.id, populate_existing=True)
-                if row is None or row.status != RequestStatus.APPROVED:
-                    raise JobCanceled
-                job = await enqueue(
-                    ctx.session,
-                    JobType.DOWNLOAD_SERIES,
-                    {
-                        "requestId": row.id,
-                        "title": row.title,
-                        "url": validate_source(exact[0]["url"]),
-                        "provider": exact[0].get("provider"),
-                        "language": exact[0].get("language"),
-                        "route": source_route(exact[0]["url"]),
-                        "acquisition": {"stage": "queued"},
-                    },
-                    created_by_id=ctx.job.created_by_id,
-                )
-                job.max_attempts = 1
-                await ctx.session.commit()
+                await _enqueue_download(ctx, row.id, exact[0])
                 break
+
+
+async def _enqueue_download(
+    ctx: JobContext,
+    request_id: str,
+    candidate: dict[str, Any],
+    extras: dict[str, Any] | None = None,
+) -> None:
+    row = await ctx.session.get(SeriesRequest, request_id, populate_existing=True)
+    if row is None or row.status != RequestStatus.APPROVED:
+        raise JobCanceled
+    job = await enqueue(
+        ctx.session,
+        JobType.DOWNLOAD_SERIES,
+        {
+            "requestId": row.id,
+            "title": row.title,
+            "url": validate_source(candidate["url"]),
+            "provider": candidate.get("provider"),
+            "language": candidate.get("language"),
+            "route": source_route(candidate["url"]),
+            **(extras or {}),
+            "acquisition": {"stage": "queued"},
+        },
+        created_by_id=ctx.job.created_by_id,
+    )
+    job.max_attempts = 1
+    await ctx.session.commit()

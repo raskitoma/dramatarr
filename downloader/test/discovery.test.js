@@ -64,7 +64,7 @@ test('ready main content wins over stalled frame navigation', async () => {
     off: () => { listener = undefined; },
     goto: () => { listener(response); return new Promise(() => {}); },
     waitForFunction: async (_check, options, target) => {
-      assert.equal(options.timeout, 90000);
+      assert.equal(options.timeout, 45000); // DISCOVERY_NAV_TIMEOUT_MS default
       assert.deepEqual(target, {href:url.href, selector:'input[type="search"]'});
       return {dispose:async () => {}};
     },
