@@ -37,6 +37,7 @@ def run_reparse(
         "created": 0,
         "updated": 0,
         "failed": 0,
+        "skipped": 0,
     }
 
     source, studio = ensure_source(
@@ -84,6 +85,12 @@ def run_reparse(
             continue
         doc = archive.get(url)
         if doc is None:
+            continue
+        # The archive is shared by every source. Where sibling adapters share a
+        # URL shape (FreeDrama's BlinkDrama and Melolo), a page the other one
+        # owns is skipped, not quarantined as this source's parse failure.
+        if not getattr(module, "owns_detail", lambda _d: True)(doc):
+            stats["skipped"] += 1
             continue
         try:
             detail = module.parse_detail(doc)

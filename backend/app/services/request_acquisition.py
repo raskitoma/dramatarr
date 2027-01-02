@@ -9,7 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import AppError
 from app.models import Job, JobStatus, JobType, RequestStatus, SeriesRequest
-from app.services.acquisition import engine_events, validate_source
+from app.services.acquisition import (
+    ROUTE_FREEDRAMA,
+    engine_events,
+    provider_edition,
+    source_route,
+    validate_source,
+)
 from app.workers.queue import JobCanceled, JobContext, enqueue
 
 
@@ -135,6 +141,9 @@ async def confirm_candidate(
             "url": validate_source(url),
             "language": candidate.get("language"),
             "provider": candidate.get("provider"),
+            # Decided by the URL being downloaded: a freedrama.ai show page goes to FreeDrama,
+            # everything else keeps the Dramafren path exactly as before.
+            "route": source_route(url),
             "acquisition": {"stage": "queued"},
         },
         created_by_id=created_by,
@@ -151,7 +160,12 @@ async def handle_find_source(ctx: JobContext) -> None:
     # Release the read transaction before progress writes use the separate control session.
     await ctx.session.commit()
     result: dict[str, Any] | None = None
-    await ctx.progress(1, "Searching Dramafren")
+    # A request whose own source is a freedrama.ai show page (BlinkDrama, Melolo) is routed to
+    # FreeDrama: the engine answers with that exact title instead of searching Dramafren.
+    route = source_route(row.source_url)
+    searching = "Resolving FreeDrama source" if route == ROUTE_FREEDRAMA else "Searching Dramafren"
+    ctx.job.payload = {**ctx.job.payload, "route": route}
+    await ctx.progress(1, searching)
     async for event in engine_events(
         ctx,
         "discover",
@@ -172,10 +186,20 @@ async def handle_find_source(ctx: JobContext) -> None:
                     "language": event.get("language"),
                 },
             }
-            await ctx.progress(10, str(event.get("message") or "Searching Dramafren"))
+            await ctx.progress(10, str(event.get("message") or searching))
     if result is None:
         raise AppError("REMOTE_IMPORT_FAILED", "Search ended without confirmation", 502)
     candidates = result.get("candidates") or []
+    if route == ROUTE_FREEDRAMA:
+        # Only the very title the request names: same FreeDrama id, nothing found by title.
+        wanted = provider_edition(row.source_url)
+        candidates = [
+            c
+            for c in candidates
+            if isinstance(c, dict)
+            and source_route(c.get("url")) == ROUTE_FREEDRAMA
+            and provider_edition(c.get("url")) == wanted
+        ]
     stage = "awaiting_review" if candidates else "no_match"
     if result.get("errors") and not candidates:
         stage = "search_failed"
@@ -225,6 +249,7 @@ async def handle_find_source(ctx: JobContext) -> None:
                         "url": validate_source(exact[0]["url"]),
                         "provider": exact[0].get("provider"),
                         "language": exact[0].get("language"),
+                        "route": source_route(exact[0]["url"]),
                         "acquisition": {"stage": "queued"},
                     },
                     created_by_id=ctx.job.created_by_id,

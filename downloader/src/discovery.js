@@ -3,8 +3,43 @@
 // These are provider namespaces published by Dramafren, not arbitrary user-supplied hosts.
 const PROVIDERS = ['reelshort', 'dramabox', 'goodshort', 'dramawave', 'netshort', 'shortmax', 'flickreels', 'radreel', 'stardusttv', 'idrama', 'flextv', 'starshort', 'kalostv', 'dramabite', 'shotshort', 'dramapops', 'microdrama', 'shortwave', 'moboreels', 'reelfren'];
 const HOSTS = new Set(['dramafren.org', 'www.dramafren.org', ...PROVIDERS.map(p => `${p}.dramafren.org`)]);
+// FreeDrama (freedrama.ai) hosts BlinkDrama and Melolo. It is only ever used for a title whose
+// own source URL is a freedrama.ai show page; Dramafren providers never route here.
+const FREEDRAMA_HOSTS = new Set(['freedrama.ai', 'www.freedrama.ai']);
+// `/{lang}/show/{slug}-{id8}` or `/{lang}/show/{slug}-{id8}/{n}`. `id8` is the first eight hex
+// digits of the series UUID and is the identity; the slug is decoration. Nothing else on the
+// host is accepted: robots.txt disallows /api/, /media/, /u/ and /c/, and none is a show page.
+const FREEDRAMA_SHOW_PATH = /^\/([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)\/show\/([a-z0-9]+(?:-[a-z0-9]+)*)-([0-9a-f]{8})(?:\/([1-9]\d{0,4}))?\/?$/;
+
+/**
+ * The parts of a freedrama.ai show URL, or null for anything else (other hosts, non-show
+ * paths, query strings or fragments, credentials, ports, plain http).
+ * @param {string} raw
+ * @returns {{lang: string, slug: string, id8: string, episode: number|null, canonical: string}|null}
+ */
+function parseFreedramaUrl(raw) {
+  let url;
+  try { url = new URL(String(raw)); } catch { return null; }
+  if (url.protocol !== 'https:' || !FREEDRAMA_HOSTS.has(url.hostname) || url.username || url.password
+    || (url.port && url.port !== '443') || url.search || url.hash) return null;
+  const found = FREEDRAMA_SHOW_PATH.exec(url.pathname);
+  if (!found) return null;
+  const [, lang, slug, id8, episode] = found;
+  return {
+    lang: lang.toLowerCase(), slug, id8,
+    episode: episode ? Number(episode) : null,
+    canonical: `https://freedrama.ai/${lang.toLowerCase()}/show/${slug}-${id8}`
+  };
+}
+function isFreedramaUrl(raw) {
+  return parseFreedramaUrl(raw) !== null;
+}
 function validateWatchUrl(raw) {
   const url = new URL(raw);
+  if (FREEDRAMA_HOSTS.has(url.hostname)) {
+    if (!parseFreedramaUrl(raw)) throw new Error('Use an HTTPS freedrama.ai show URL.');
+    return url;
+  }
   if (url.protocol !== 'https:' || !HOSTS.has(url.hostname) || url.username || url.password || (url.port && url.port !== '443')) {
     throw new Error('Use an HTTPS Dramafren provider URL.');
   }
@@ -210,4 +245,4 @@ async function searchWithPage(page, options, waitForChallenge) {
   }
   return {candidates:classifyCandidates(rows,query,sourceUrl),errors,provider,languages:languageList,availableLanguages,perLanguageLimit:10};
 }
-module.exports = { PROVIDERS, validateWatchUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery };
+module.exports = { PROVIDERS, validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery };

@@ -218,6 +218,7 @@ series total or the original source URL.
 | `PUPPETEER_EXECUTABLE_PATH` / `CHROME_PATH` | auto-detected | Chrome/Chromium binary. |
 | `HEADLESS` | `0` | Set to `1` for true `--headless=new`. Cloudflare fails it far more often — prefer Xvfb. |
 | `CHROME_USER_DATA_DIR` | unset | Persist the Chrome profile (keeps `cf_clearance` between runs). |
+| `FREEDRAMA_CHROME_USER_DATA_DIR` | `/app/.chrome-profile-freedrama` when `CHROME_USER_DATA_DIR` is set, else unset | Separate profile for freedrama.ai (its Google sign-in). Refused if it equals `CHROME_USER_DATA_DIR`. |
 | `DRAMADOWN_NO_XVFB` | `0` | Container only: skip the virtual display and run truly headless. |
 | `CHALLENGE_TIMEOUT_MS` | `60000` | How long to wait for Cloudflare to clear. |
 | `NAVIGATION_TIMEOUT_MS` | `60000` | Page navigation timeout. |
@@ -225,6 +226,39 @@ series total or the original source URL.
 | `DRAMADOWN_BACKEND` | `auto` | `auto` (native, falling back to yt-dlp), `native`, or `ytdlp`. |
 | `MAX_EPISODES` | `0` | Cap how many episodes are resolved. `0` means all — useful for testing a new site. |
 | `CHALLENGE_ATTEMPTS` | `3` | Navigation retries when the origin errors or the challenge sticks. |
+
+---
+
+## 🔑 FreeDrama.ai Google Login
+
+BlinkDrama and Melolo titles are acquired from **freedrama.ai**, and only when the request's own
+source URL is a freedrama.ai show page (`https://freedrama.ai/{lang}/show/{slug}-{id8}`). Every
+Dramafren provider keeps its existing path. FreeDrama plays only the first few episodes of a
+title while signed out, so the downloader keeps a Google sign-in in its **own** profile volume,
+`dramatarr_downloader_freedrama_profile` (never the Dramafren profile with `cf_clearance`).
+
+Without a sign-in, an acquisition downloads the free episodes and then stops with
+`login_required` at the first locked one. It never saves a different episode in its place: a
+captured stream must name the exact series UUID and episode number.
+
+One-time sign-in on the Docker host (downtime is a few minutes):
+
+```bash
+docker compose up -d downloader       # once, so Compose creates the volume
+docker compose stop downloader        # nothing else may hold the profile
+downloader/scripts/freedrama-login.sh login
+#   From your computer: ssh -N -L 5900:127.0.0.1:5900 <docker-host>
+#   VNC to localhost:5900 with the one-time password the script prints,
+#   sign in on https://freedrama.ai with Google, then quit Chrome from its menu.
+downloader/scripts/freedrama-login.sh verify   # {"signedIn":true,...} and exit 0
+docker compose start downloader
+```
+
+The login container publishes VNC on `127.0.0.1` only, mounts only the FreeDrama profile
+volume, runs an ordinary Chrome with nothing automating it, and removes itself when Chrome
+closes. If FreeDrama later signs the profile out, jobs fail with `login_required` again; repeat
+the steps above. A `challenge` failure (HTTP 403 `check_required`) means FreeDrama asked for a
+Turnstile check; retry later.
 
 ---
 

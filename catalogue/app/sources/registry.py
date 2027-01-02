@@ -27,12 +27,18 @@ ADAPTERS: dict[str, str] = {
     # Hosted on the ReelFren aggregator. `app.sources.reelfren` is the shared
     # engine and is deliberately NOT listed: it is not a studio.
     "reelygo": "app.sources.reelygo",
+    # Hosted on the FreeDrama aggregator. `app.sources.freedrama` is the shared
+    # engine and, like reelfren, is deliberately NOT listed.
+    "blinkdrama": "app.sources.blinkdrama",
+    "melolo": "app.sources.melolo",
     "imdb": "app.sources.imdb",
 }
 
 #: Sources that crawl a catalogue. IMDb is an enricher: it has no watch URL and
 #: is never the subject of a catalogue sync.
-PLATFORM_KEYS = ("dramabox", "reelshort", "goodshort", "netshort", "reelygo")
+PLATFORM_KEYS = (
+    "dramabox", "reelshort", "goodshort", "netshort", "reelygo", "blinkdrama", "melolo",
+)
 
 
 def load(key: str) -> ModuleType:

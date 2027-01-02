@@ -44,6 +44,55 @@ PROVIDERS = {
 }
 SOURCE_HOSTS = {"dramafren.org", "www.dramafren.org"} | {f"{p}.dramafren.org" for p in PROVIDERS}
 
+# FreeDrama hosts BlinkDrama and Melolo. It is a route only for a title whose own source URL is
+# a freedrama.ai show page; a Dramafren provider never goes there. Keep in step with
+# `parseFreedramaUrl` in `downloader/src/discovery.js`.
+FREEDRAMA_HOSTS = frozenset({"freedrama.ai", "www.freedrama.ai"})
+FREEDRAMA_SHOW_PATH = re.compile(
+    r"/([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)/show/([a-z0-9]+(?:-[a-z0-9]+)*)-([0-9a-f]{8})"
+    r"(?:/([1-9][0-9]{0,4}))?/?"
+)
+ROUTE_FREEDRAMA = "freedrama"
+ROUTE_DRAMAFREN = "dramafren"
+
+
+def freedrama_show(url: str | None) -> tuple[str, str, str] | None:
+    """`(lang, slug, id8)` for an HTTPS freedrama.ai show URL, else None.
+
+    `https://freedrama.ai/{lang}/show/{slug}-{id8}[/{n}]` only: no other path on the host (its
+    `/api/`, `/media/`, `/u/`, `/c/` are robots-disallowed and none is a show), no query or
+    fragment, no credentials, no port but 443. `id8` is the series UUID's first eight hex
+    digits and is the identity; the slug is decoration.
+    """
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "") not in FREEDRAMA_HOSTS
+        or parsed.username
+        or parsed.password
+        or port not in {None, 443}
+        or parsed.query
+        or parsed.fragment
+        or "?" in url
+        or "#" in url
+    ):
+        return None
+    found = FREEDRAMA_SHOW_PATH.fullmatch(parsed.path)
+    if not found:
+        return None
+    return found.group(1).lower(), found.group(2), found.group(3)
+
+
+def source_route(url: str | None) -> str:
+    """Which engine path acquires `url`: FreeDrama for its show pages, Dramafren otherwise."""
+    return ROUTE_FREEDRAMA if freedrama_show(url) else ROUTE_DRAMAFREN
+
 
 def validate_source(url: str) -> str:
     try:
@@ -51,6 +100,10 @@ def validate_source(url: str) -> str:
         port = parsed.port
     except ValueError as exc:
         raise AppError("URL_NOT_ALLOWED", "Invalid watch URL", 400) from exc
+    if (parsed.hostname or "") in FREEDRAMA_HOSTS:
+        if freedrama_show(url) is None:
+            raise AppError("URL_NOT_ALLOWED", "Use an HTTPS freedrama.ai show URL", 400)
+        return url.strip()
     if (
         parsed.scheme != "https"
         or parsed.hostname not in SOURCE_HOSTS
@@ -108,9 +161,12 @@ def _answers_language(wanted: str, downloaded: str | None) -> bool:
 def explicit_language(url: str | None) -> str | None:
     """The language edition a watch URL names outright, as a normalized tag (`es`, `pt-br`).
 
-    Only a `lang` or `language` query parameter counts (`lang` first). A URL that says nothing
-    returns None: the absence of a language is not a claim about one, and nothing is guessed
-    from the host, the path or the title.
+    A `lang` or `language` query parameter counts (`lang` first). So does the locale segment of
+    a FreeDrama show URL (`https://freedrama.ai/en/show/...` is `en`): that site publishes each
+    language edition under its own path prefix and never as a parameter, and `freedrama_show`
+    accepts only that exact shape. A URL that says nothing returns None: the absence of a
+    language is not a claim about one, and nothing is guessed from any other host's path, the
+    host itself or the title.
     """
     if not url:
         return None
@@ -124,6 +180,9 @@ def explicit_language(url: str | None) -> str | None:
             found = _language_tag(value)
             if found:
                 return found
+    show = freedrama_show(url)
+    if show:
+        return _language_tag(show[0])
     return None
 
 
@@ -154,9 +213,16 @@ def provider_edition(url: str | None) -> tuple[str, str] | None:
     `dramabox.com/drama/{id}`, `netshort.com[/{locale}]/full-episodes/{id}`). No other path is
     used: platform pages often end in a slug that merely contains the id, and a guess there
     would report a conflict between two links to the same show.
+
+    A freedrama.ai show URL (BlinkDrama, Melolo) is `("freedrama", id8)`: the eight hex digits
+    its `/show/{slug}-{id8}` path ends in, which the site itself resolves by, whatever the slug.
     """
     if not url:
         return None
+    show = freedrama_show(url)
+    if show is not None:
+        # FreeDrama's own id: the series UUID prefix every show URL ends in.
+        return ROUTE_FREEDRAMA, show[2]
     try:
         parsed = urlsplit(url.strip())
         host = (parsed.hostname or "").lower()
@@ -255,6 +321,16 @@ _ENGINE_FAILURES = {
     "no_playable_episodes": "The provider page did not expose playable episodes",
     "extraction_failed": "Could not extract episode links",
     "transfer_failed": "Could not transfer episodes",
+    # FreeDrama (BlinkDrama, Melolo). Never a different episode saved in a locked one's place.
+    "login_required": (
+        "FreeDrama needs a signed-in account for locked episodes; sign in with Google in the "
+        "downloader's FreeDrama Chrome profile (downloader/scripts/freedrama-login.sh), then retry"
+    ),
+    "locked": (
+        "FreeDrama keeps this episode locked even for the signed-in account; nothing was saved "
+        "in its place"
+    ),
+    "unavailable": "FreeDrama did not start playback for this episode; retry later",
 }
 
 
@@ -267,6 +343,10 @@ def _engine_failure(event: dict[str, Any]) -> str:
     if reason == "provider_http" and type(status) is int and 400 <= status <= 599:
         return f"{phase}: provider returned HTTP {status}"
     detail = _ENGINE_FAILURES.get(str(reason))
+    episode = event.get("episode")
+    if detail and reason in {"login_required", "locked", "unavailable"}:
+        where = f" (episode {episode})" if type(episode) is int and 0 < episode < 100000 else ""
+        return f"{phase}{where}: {detail}"
     return f"{phase}: {detail}" if detail else "Source operation failed; retry available"
 
 

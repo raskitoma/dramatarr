@@ -8,7 +8,8 @@ const crypto = require('crypto');
 
 const { extractDramaVideoUris } = require('./src/extractor');
 const { downloadDramaEpisodes } = require('./src/downloader');
-const { validateWatchUrl } = require('./src/discovery');
+const { validateWatchUrl, isFreedramaUrl, parseFreedramaUrl } = require('./src/discovery');
+const freedrama = require('./src/freedrama');
 const { createProgressReporter } = require('./src/progress');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -295,7 +296,15 @@ async function handleDownloadStream(req, res) {
   }
 }
 
+// FreeDrama's typed outcomes, kept distinct so Dramatarr can tell the operator what to do.
+const FREEDRAMA_REASONS = { login_required: 'login_required', locked: 'locked', unavailable: 'unavailable', challenge: 'provider_access' };
+
 function acquisitionFailure(error, phase) {
+  if (error instanceof freedrama.FreedramaError && FREEDRAMA_REASONS[error.code]) {
+    const episode = Number(error.extra?.episode);
+    return { reason: FREEDRAMA_REASONS[error.code], route: 'freedrama', code: error.code,
+      ...(Number.isInteger(episode) && episode > 0 ? { episode } : {}) };
+  }
   const message = String(error?.message || '');
   const http = /\bHTTP ([45]\d{2})\b/.exec(message);
   if (http) return { reason: 'provider_http', httpStatus: Number(http[1]) };
@@ -323,6 +332,26 @@ async function handleAcquire(req, res) {
   const report = createProgressReporter(data => stream.send('progress', data));
   let phase = 'extracting';
   try {
+    if (isFreedramaUrl(payload.url)) {
+      // A title whose own source is freedrama.ai (BlinkDrama, Melolo). Dramafren is not touched.
+      const summary = await freedrama.acquireFreedramaSeries(payload.url, {
+        baseDir: path.join(DOWNLOAD_DIR, payload.jobId),
+        signal: stream.signal,
+        concurrency: 1,
+        force: false,
+        onProgress: event => {
+          if (['downloading', 'episode_progress', 'episode_done', 'episode_skipped', 'episode_error'].includes(event.stage)) phase = 'downloading';
+          else if (event.stage === 'resolving') phase = 'extracting';
+          report(event);
+        }
+      });
+      if (!stream.signal.aborted) stream.send('complete', {
+        kind: 'complete', route: 'freedrama', cleanTitle: summary.cleanTitle,
+        failedCount: summary.failedCount, downloadedCount: summary.downloadedCount,
+        episodesTotal: summary.episodesTotal || summary.total, signedIn: summary.signedIn
+      });
+      return;
+    }
     const result = await extractDramaVideoUris(payload.url, {
       signal: stream.signal,
       onProgress: report
@@ -355,6 +384,18 @@ async function handleDiscover(req, res) {
   let payload;
   try { payload = await readJsonBody(req); } catch { return sendJson(res,400,{error:'Invalid body'}); }
   if (typeof payload.query !== 'string' || !payload.query.trim() || payload.query.length > 300) return sendJson(res,400,{error:'Invalid query'});
+  const show = parseFreedramaUrl(payload.sourceUrl);
+  if (show) {
+    // The request already names its exact FreeDrama title, so there is nothing to search for:
+    // the one verified candidate is that title's canonical URL. No browser, no Dramafren.
+    const stream = startEventStream(req, res);
+    const candidate = { title: payload.query.trim().slice(0, 500), url: show.canonical, provider: 'freedrama',
+      language: show.lang || 'en', externalId: show.id8, episodes: null, idMatch: true, titleMatch: false, route: 'freedrama' };
+    stream.send('complete', { kind: 'complete', candidates: [candidate], errors: [], provider: 'freedrama', route: 'freedrama',
+      languages: [candidate.language], availableLanguages: {}, perLanguageLimit: 1 });
+    stream.close();
+    return;
+  }
   if (extractionInFlight) return sendJson(res,409,{error:'Worker busy'});
   extractionInFlight=true;
   const stream=startEventStream(req,res);

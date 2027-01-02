@@ -136,6 +136,9 @@ services:
       DOWNLOAD_DIR: /incoming
       DRAMATARR_WORKER_KEY: ${DRAMATARR_WORKER_KEY:?set the internal worker key}
       CHROME_USER_DATA_DIR: /app/.chrome-profile
+      # FreeDrama (BlinkDrama, Melolo) uses its own profile, holding its one-time Google
+      # sign-in. Never the Dramafren profile above. See downloader/README.md.
+      FREEDRAMA_CHROME_USER_DATA_DIR: /app/.chrome-profile-freedrama
     volumes:
       - type: bind
         source: ${DRAMATARR_INCOMING_PATH:?set a separate staging directory}
@@ -145,6 +148,9 @@ services:
       - type: volume
         source: downloader_profile
         target: /app/.chrome-profile
+      - type: volume
+        source: downloader_freedrama_profile
+        target: /app/.chrome-profile-freedrama
     shm_size: 2gb
     expose:
       - "3000"
@@ -158,3 +164,6 @@ volumes:
   downloader_profile:
     external: true
     name: ${DRAMATARR_CHROME_VOLUME:?preserve the existing Chrome profile volume}
+  # Compose-managed (created on first `up`, named dramatarr_downloader_freedrama_profile), so
+  # existing deployments need no new setting. Starts signed out.
+  downloader_freedrama_profile: {}
