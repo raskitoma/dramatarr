@@ -11,9 +11,13 @@ from app.config import get_settings
 from app.errors import AppError
 from app.models import Job, JobStatus, JobType, RequestStatus, SeriesRequest
 from app.services.acquisition import (
+    ROUTE_DRAMAFREN,
     ROUTE_FREEDRAMA,
+    ROUTE_REELFREN,
     EngineTimeout,
+    _catalogue_title_id,
     engine_events,
+    freedrama_show,
     provider_edition,
     resolve_direct_candidates,
     source_route,
@@ -214,6 +218,71 @@ async def _resolve_from_catalogue(ctx: JobContext, row: SeriesRequest) -> bool:
     return True
 
 
+async def _freedrama_reelfren_providers(session: AsyncSession, row: SeriesRequest) -> list[str]:
+    """Narrows ReelFren search to the request's Dramadex studio (blinkdrama or melolo) when known."""
+    title_id = _catalogue_title_id(row)
+    if title_id is not None:
+        from app.services import dramadex
+
+        client = await dramadex.try_client(session)
+        if client is not None:
+            try:
+                title = await client.title(title_id)
+                if title is not None:
+                    keys = [
+                        s.key.lower()
+                        for s in title.studios
+                        if (s.key or "").lower() in {"blinkdrama", "melolo"}
+                    ]
+                    if keys:
+                        return list(dict.fromkeys(keys))
+            except Exception:
+                pass
+    return ["blinkdrama", "melolo"]
+
+
+def _freedrama_fallback_candidate(row: SeriesRequest) -> dict[str, Any] | None:
+    show = freedrama_show(row.source_url)
+    if show is None:
+        return None
+    lang, slug, id8 = show
+    return {
+        "title": row.title,
+        "url": f"https://freedrama.ai/{lang}/show/{slug}-{id8}",
+        "provider": "freedrama",
+        "language": lang or "en",
+        "externalId": id8,
+        "episodes": None,
+        "idMatch": True,
+        "titleMatch": False,
+        "route": ROUTE_FREEDRAMA,
+    }
+
+
+async def _run_engine_discover(
+    ctx: JobContext,
+    discover_payload: dict[str, Any],
+    *,
+    searching_label: str,
+    timeout: int,
+) -> dict[str, Any] | None:
+    result: dict[str, Any] | None = None
+    async for event in engine_events(ctx, "discover", discover_payload, overall_timeout=timeout):
+        if event.get("kind") == "complete":
+            result = event
+        else:
+            ctx.job.payload = {
+                **ctx.job.payload,
+                "acquisition": {
+                    "stage": "searching",
+                    "provider": event.get("provider"),
+                    "language": event.get("language"),
+                },
+            }
+            await ctx.progress(10, str(event.get("message") or searching_label))
+    return result
+
+
 async def handle_find_source(ctx: JobContext) -> None:
     payload = ctx.job.payload or {}
     row = await ctx.session.get(SeriesRequest, payload.get("requestId"))
@@ -221,10 +290,14 @@ async def handle_find_source(ctx: JobContext) -> None:
         raise JobCanceled
     # Release the read transaction before progress writes use the separate control session.
     await ctx.session.commit()
-    # FreeDrama titles keep their own resolution and profile; never build a Dramafren link.
+    settings = get_settings()
+    url_route = source_route(row.source_url)
+    # Direct catalogue resolution: works for Dramafren ids and direct reelfren.net URLs.
+    # FreeDrama URLs use their own resolution (ReelFren primary with FreeDrama fallback when enabled).
     if (
         not payload.get("forceSearch")
-        and source_route(row.source_url) != ROUTE_FREEDRAMA
+        and url_route != ROUTE_FREEDRAMA
+        and not (url_route == ROUTE_DRAMAFREN and settings.reelfren_discovery_primary)
         and await _resolve_from_catalogue(ctx, row)
     ):
         candidates = ctx.job.payload["candidates"]
@@ -234,55 +307,127 @@ async def handle_find_source(ctx: JobContext) -> None:
                 ctx, row.id, candidates[0], _direct_extras(ctx.job, candidates[0])
             )
         return
-    result: dict[str, Any] | None = None
-    timeout = get_settings().discovery_timeout_seconds
-    # A request whose own source is a freedrama.ai show page (BlinkDrama, Melolo) is routed to
-    # FreeDrama: the engine answers with that exact title instead of searching Dramafren.
-    route = source_route(row.source_url)
-    searching = "Resolving FreeDrama source" if route == ROUTE_FREEDRAMA else "Searching Dramafren"
+
+    timeout = settings.discovery_timeout_seconds
+    use_reelfren_for_freedrama = (
+        url_route == ROUTE_FREEDRAMA and settings.reelfren_primary_for_freedrama
+    )
+    use_reelfren_for_general = (
+        url_route == ROUTE_DRAMAFREN and settings.reelfren_discovery_primary
+    )
+    route = (
+        ROUTE_REELFREN
+        if (url_route == ROUTE_REELFREN or use_reelfren_for_freedrama or use_reelfren_for_general)
+        else url_route
+    )
+    searching = (
+        "Searching ReelFren"
+        if route == ROUTE_REELFREN
+        else ("Resolving FreeDrama source" if route == ROUTE_FREEDRAMA else "Searching Dramafren")
+    )
     ctx.job.payload = {**ctx.job.payload, "route": route}
     await ctx.progress(1, searching)
+
+    discover_body: dict[str, Any] = {
+        "query": row.title,
+        "sourceUrl": row.source_url,
+        "languages": payload.get("languages"),
+        "jobId": ctx.job.id,
+    }
+    if route == ROUTE_REELFREN:
+        discover_body["route"] = ROUTE_REELFREN
+        if use_reelfren_for_freedrama:
+            discover_body["providers"] = await _freedrama_reelfren_providers(ctx.session, row)
+            await ctx.session.commit()
+        elif use_reelfren_for_general:
+            ed = provider_edition(row.source_url)
+            if ed is not None and ed[0] != "reelfren":
+                discover_body["providers"] = [ed[0]]
+
+    result: dict[str, Any] | None = None
+    reelfren_fallback_error: str | None = None
     try:
-        async for event in engine_events(
+        result = await _run_engine_discover(
+            ctx, discover_body, searching_label=searching, timeout=timeout
+        )
+    except EngineTimeout as exc:
+        if use_reelfren_for_freedrama:
+            fallback = _freedrama_fallback_candidate(row)
+            if fallback is not None:
+                result = {
+                    "candidates": [fallback],
+                    "errors": [{"provider": "reelfren", "language": "*", "error": "timed out; fell back to FreeDrama"}],
+                    "timedOut": True,
+                }
+        elif use_reelfren_for_general:
+            reelfren_fallback_error = str(exc.message)
+        if result is None and not use_reelfren_for_general:
+            ctx.job.payload = {
+                **ctx.job.payload,
+                "acquisition": {"stage": "search_failed", "candidatesCount": 0, "timedOut": True},
+            }
+            label_timeout = (
+                "ReelFren search timed out"
+                if route == ROUTE_REELFREN
+                else (
+                    "FreeDrama source resolution timed out"
+                    if route == ROUTE_FREEDRAMA
+                    else "Dramafren search timed out"
+                )
+            )
+            await ctx.progress(100, label_timeout)
+            raise
+    except AppError as exc:
+        if use_reelfren_for_freedrama:
+            fallback = _freedrama_fallback_candidate(row)
+            if fallback is not None:
+                result = {
+                    "candidates": [fallback],
+                    "errors": [{"provider": "reelfren", "language": "*", "error": f"{exc.message}; fell back to FreeDrama"}],
+                    "timedOut": False,
+                }
+            else:
+                raise
+        elif use_reelfren_for_general:
+            reelfren_fallback_error = str(exc.message)
+        else:
+            raise
+
+    # General ReelFren primary discovery falls back to Dramafren if ReelFren failed, found
+    # nothing, or (in automatic mode) produced no exact provider-id match.
+    rf_candidates = (result or {}).get("candidates") or []
+    needs_auto_fallback = (
+        not payload.get("reviewBeforeDownload", True)
+        and not any(isinstance(c, dict) and c.get("idMatch") for c in rf_candidates)
+    )
+    if use_reelfren_for_general and (result is None or not rf_candidates or needs_auto_fallback or reelfren_fallback_error):
+        if not payload.get("forceSearch") and await _resolve_from_catalogue(ctx, row):
+            direct_candidates = ctx.job.payload["candidates"]
+            if not payload.get("reviewBeforeDownload", True):
+                await _enqueue_download(
+                    ctx, row.id, direct_candidates[0], _direct_extras(ctx.job, direct_candidates[0])
+                )
+            return
+        await ctx.progress(15, "Searching Dramafren (fallback)")
+        route = ROUTE_DRAMAFREN
+        ctx.job.payload = {**ctx.job.payload, "route": route}
+        result = await _run_engine_discover(
             ctx,
-            "discover",
             {
                 "query": row.title,
                 "sourceUrl": row.source_url,
                 "languages": payload.get("languages"),
                 "jobId": ctx.job.id,
             },
-            overall_timeout=timeout,
-        ):
-            if event.get("kind") == "complete":
-                result = event
-            else:
-                ctx.job.payload = {
-                    **ctx.job.payload,
-                    "acquisition": {
-                        "stage": "searching",
-                        "provider": event.get("provider"),
-                        "language": event.get("language"),
-                    },
-                }
-                await ctx.progress(10, str(event.get("message") or searching))
-    except EngineTimeout:
-        ctx.job.payload = {
-            **ctx.job.payload,
-            "acquisition": {"stage": "search_failed", "candidatesCount": 0, "timedOut": True},
-        }
-        await ctx.progress(
-            100,
-            "FreeDrama source resolution timed out"
-            if route == ROUTE_FREEDRAMA
-            else "Dramafren search timed out",
+            searching_label="Searching Dramafren",
+            timeout=timeout,
         )
-        raise
+
     if result is None:
         raise AppError("REMOTE_IMPORT_FAILED", "Search ended without confirmation", 502)
     candidates = result.get("candidates") or []
     timed_out = bool(result.get("timedOut"))
-    if route == ROUTE_FREEDRAMA:
+    if url_route == ROUTE_FREEDRAMA and not use_reelfren_for_freedrama:
         # Only the very title the request names: same FreeDrama id, nothing found by title.
         wanted = provider_edition(row.source_url)
         candidates = [
@@ -292,6 +437,25 @@ async def handle_find_source(ctx: JobContext) -> None:
             and source_route(c.get("url")) == ROUTE_FREEDRAMA
             and provider_edition(c.get("url")) == wanted
         ]
+    elif use_reelfren_for_freedrama:
+        # Keep ReelFren matches first, and always offer the exact FreeDrama page as fallback.
+        wanted = provider_edition(row.source_url)
+        filtered = [
+            c
+            for c in candidates
+            if isinstance(c, dict)
+            and (
+                source_route(c.get("url")) == ROUTE_REELFREN
+                or (
+                    source_route(c.get("url")) == ROUTE_FREEDRAMA
+                    and provider_edition(c.get("url")) == wanted
+                )
+            )
+        ]
+        fallback = _freedrama_fallback_candidate(row)
+        if fallback is not None and not any(c.get("url") == fallback["url"] for c in filtered):
+            filtered.append(fallback)
+        candidates = filtered
     stage = "awaiting_review" if candidates else "no_match"
     if (result.get("errors") or timed_out) and not candidates:
         stage = "search_failed"
@@ -312,7 +476,11 @@ async def handle_find_source(ctx: JobContext) -> None:
         detail = (
             f"{first.get('provider', '?')} / {first.get('language', '?')}: {first.get('error', '')}"
         )
-        label = "FreeDrama" if route == ROUTE_FREEDRAMA else "Dramafren"
+        label = (
+            "ReelFren"
+            if route == ROUTE_REELFREN
+            else ("FreeDrama" if route == ROUTE_FREEDRAMA else "Dramafren")
+        )
         await ctx.progress(100, f"{label} search failed")
         raise AppError("REMOTE_IMPORT_FAILED", f"{label} search failed ({detail[:350]})", 502)
     if candidates and timed_out:

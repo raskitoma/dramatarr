@@ -8,8 +8,9 @@ const crypto = require('crypto');
 
 const { extractDramaVideoUris } = require('./src/extractor');
 const { downloadDramaEpisodes } = require('./src/downloader');
-const { validateWatchUrl, isFreedramaUrl, parseFreedramaUrl } = require('./src/discovery');
+const { validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, isReelfrenUrl, parseReelfrenUrl } = require('./src/discovery');
 const freedrama = require('./src/freedrama');
+const reelfren = require('./src/reelfren');
 const { createConcurrencyPool, parseMaxConcurrency } = require('./src/profile-pool');
 const { createProgressReporter } = require('./src/progress');
 const { logEvent } = require('./src/log');
@@ -311,12 +312,23 @@ async function handleDownloadStream(req, res) {
 
 // FreeDrama's typed outcomes, kept distinct so Dramatarr can tell the operator what to do.
 const FREEDRAMA_REASONS = { login_required: 'login_required', locked: 'locked', unavailable: 'unavailable', challenge: 'provider_access' };
+const REELFREN_REASONS = { locked: 'locked', unavailable: 'unavailable', not_found: 'unavailable', challenge: 'provider_access', timeout: 'timeout' };
 
 function acquisitionFailure(error, phase) {
   if (error instanceof freedrama.FreedramaError && FREEDRAMA_REASONS[error.code]) {
     const episode = Number(error.extra?.episode);
     return { reason: FREEDRAMA_REASONS[error.code], route: 'freedrama', code: error.code,
       ...(Number.isInteger(episode) && episode > 0 ? { episode } : {}) };
+  }
+  if (error instanceof reelfren.ReelfrenError) {
+    if (error.code === 'page_not_found' || error.code === 'language_mismatch') {
+      return { reason: 'provider_http', httpStatus: 404, route: 'reelfren', code: error.code };
+    }
+    if (REELFREN_REASONS[error.code]) {
+      const episode = Number(error.extra?.episode);
+      return { reason: REELFREN_REASONS[error.code], route: 'reelfren', code: error.code,
+        ...(Number.isInteger(episode) && episode > 0 ? { episode } : {}) };
+    }
   }
   const message = String(error?.message || '');
   const http = /\bHTTP ([45]\d{2})\b/.exec(message);
@@ -348,6 +360,34 @@ async function handleAcquire(req, res) {
   const jobId = payload.jobId;
   logEvent('acquire_start', { jobId, host: new URL(payload.url).hostname });
   try {
+    if (isReelfrenUrl(payload.url)) {
+      const profile = workerPool.checkoutProfile(process.env.CHROME_USER_DATA_DIR, lease.slot);
+      try {
+        const summary = await reelfren.acquireReelfrenSeries(payload.url, {
+          baseDir: path.join(DOWNLOAD_DIR, payload.jobId),
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          userDataDir: profile.userDataDir,
+          signal: stream.signal,
+          concurrency: 1,
+          force: false,
+          jobId,
+          onProgress: event => {
+            if (['downloading', 'episode_progress', 'episode_done', 'episode_skipped', 'episode_error'].includes(event.stage)) phase = 'downloading';
+            else if (event.stage === 'resolving') phase = 'extracting';
+            report(event);
+          }
+        });
+        if (!stream.signal.aborted) stream.send('complete', {
+          kind: 'complete', route: 'reelfren', cleanTitle: summary.cleanTitle,
+          failedCount: summary.failedCount, downloadedCount: summary.downloadedCount,
+          episodesTotal: summary.episodesTotal || summary.total
+        });
+      } finally {
+        profile.release();
+      }
+      logEvent('acquire_end', { jobId, route: 'reelfren', outcome: stream.signal.aborted ? 'cancelled' : 'complete', durationMs: Date.now() - started });
+      return;
+    }
     if (isFreedramaUrl(payload.url)) {
       // A title whose own source is freedrama.ai (BlinkDrama, Melolo). Dramafren is not touched.
       const profile = workerPool.checkoutProfile(freedrama.freedramaProfileDir(), lease.slot);
@@ -417,8 +457,33 @@ async function handleDiscover(req, res) {
   let payload;
   try { payload = await readJsonBody(req); } catch { return sendJson(res,400,{error:'Invalid body'}); }
   if (typeof payload.query !== 'string' || !payload.query.trim() || payload.query.length > 300) return sendJson(res,400,{error:'Invalid query'});
+  const rfDirect = parseReelfrenUrl(payload.sourceUrl);
+  if (rfDirect && payload.route !== 'dramafren') {
+    const stream = startEventStream(req, res);
+    const langs = rfDirect.lang
+      ? [rfDirect.lang]
+      : (Array.isArray(payload.languages) && payload.languages.length ? payload.languages : ['es', 'en']);
+    const candidates = langs.map(lang => {
+      const cleanLang = String(lang || 'en').trim().toLowerCase() || 'en';
+      return {
+        title: payload.query.trim().slice(0, 500),
+        url: `https://reelfren.net/drama/${rfDirect.provider}/${rfDirect.id}?lang=${encodeURIComponent(cleanLang)}`,
+        provider: rfDirect.provider,
+        language: cleanLang,
+        externalId: rfDirect.id,
+        episodes: null,
+        idMatch: true,
+        titleMatch: false,
+        route: 'reelfren'
+      };
+    });
+    stream.send('complete', { kind: 'complete', candidates, errors: [], provider: rfDirect.provider, route: 'reelfren',
+      languages: langs, availableLanguages: {}, perLanguageLimit: candidates.length });
+    stream.close();
+    return;
+  }
   const show = parseFreedramaUrl(payload.sourceUrl);
-  if (show) {
+  if (show && payload.route !== 'reelfren') {
     // The request already names its exact FreeDrama title, so there is nothing to search for:
     // the one verified candidate is that title's canonical URL. No browser, no Dramafren.
     const stream = startEventStream(req, res);
@@ -442,13 +507,26 @@ async function handleDiscover(req, res) {
   try {
     profile = workerPool.checkoutProfile(process.env.CHROME_USER_DATA_DIR, lease.slot);
     stream = startEventStream(req, res);
-    logEvent('discover_start', { jobId });
-    const result = await extractDramaVideoUris('https://dramafren.org/', {
-      signal: stream.signal,
-      userDataDir: profile.userDataDir,
-      onProgress: p => stream.send('progress', { kind: 'progress', stage: 'searching', provider: p.provider, language: p.language, message: p.message }),
-      discovery: { query: payload.query, sourceUrl: payload.sourceUrl, languages: payload.languages || ['es', 'en'], jobId, maxDurationMs }
-    });
+    const useReelfrenSearch = payload.route === 'reelfren';
+    logEvent('discover_start', { jobId, route: useReelfrenSearch ? 'reelfren' : 'dramafren' });
+    const result = useReelfrenSearch
+      ? await reelfren.searchReelfren({
+          query: payload.query,
+          sourceUrl: payload.sourceUrl,
+          providers: Array.isArray(payload.providers) && payload.providers.length ? payload.providers : [null],
+          languages: payload.languages || ['es', 'en'],
+          userDataDir: profile.userDataDir,
+          signal: stream.signal,
+          jobId,
+          maxDurationMs,
+          onProgress: p => stream.send('progress', { kind: 'progress', stage: 'searching', provider: p.provider, language: p.language, message: p.message })
+        })
+      : await extractDramaVideoUris('https://dramafren.org/', {
+          signal: stream.signal,
+          userDataDir: profile.userDataDir,
+          onProgress: p => stream.send('progress', { kind: 'progress', stage: 'searching', provider: p.provider, language: p.language, message: p.message }),
+          discovery: { query: payload.query, sourceUrl: payload.sourceUrl, languages: payload.languages || ['es', 'en'], jobId, maxDurationMs }
+        });
     stream.send('complete', { kind: 'complete', ...result, timedOut: Boolean(result.timedOut) });
     logEvent('discover_end', { jobId, outcome: result.timedOut ? 'timed_out' : 'complete', durationMs: Date.now() - started,
       candidatesCount: result.candidates?.length || 0, errorsCount: result.errors?.length || 0, timedOut: Boolean(result.timedOut) });

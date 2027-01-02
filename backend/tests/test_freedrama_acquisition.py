@@ -244,6 +244,7 @@ def _freedrama_candidate(url=SHOW, **extra):
 
 
 async def test_freedrama_request_routes_to_freedrama(db, viewer_user, monkeypatch):
+    monkeypatch.setattr(get_settings(), "reelfren_primary_for_freedrama", False)
     row = await _request(db, viewer_user, CATALOGUE_URL)
     job, downloads, messages, seen = await _run_search(
         db, row, monkeypatch, [_freedrama_candidate()]
@@ -261,6 +262,7 @@ async def test_freedrama_request_routes_to_freedrama(db, viewer_user, monkeypatc
 async def test_freedrama_request_never_takes_another_title_or_a_dramafren_result(
     db, viewer_user, monkeypatch
 ):
+    monkeypatch.setattr(get_settings(), "reelfren_primary_for_freedrama", False)
     row = await _request(db, viewer_user, CATALOGUE_URL)
     job, downloads, _, _ = await _run_search(
         db,
@@ -291,8 +293,9 @@ async def test_dramafren_request_keeps_the_dramafren_route(db, viewer_user, monk
         monkeypatch,
         [{"title": "El Rey", "url": url, "provider": "reelshort", "language": "es", "idMatch": 1}],
     )
-    assert messages[0] == "Searching Dramafren"
-    assert job.payload["route"] == "dramafren"
+    # ReelFren search is primary by default; the Dramafren candidate it returns keeps its route.
+    assert messages[0] == "Searching ReelFren"
+    assert job.payload["route"] == "reelfren"
     assert [d.payload["route"] for d in downloads] == ["dramafren"]
     assert downloads[0].payload["url"] == url
     assert downloads[0].payload["provider"] == "reelshort"
