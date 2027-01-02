@@ -31,7 +31,11 @@ async def latest_job(session: AsyncSession, request_id: str) -> Job | None:
     )
 
 
-def _request_searches(request_id: str) -> Select[tuple[Job]]:
+# `Select[Any]`, not `Select[tuple[Job]]`, because the row parameter changed arity between
+# SQLAlchemy majors: 2.0 types `select(Job)` as `Select[tuple[Job]]` and 2.1 types it as
+# `Select[Job]`. `sqlalchemy[asyncio]>=2.0.36` has no upper bound, so CI resolves whichever is
+# current and a precise annotation is wrong under one of them. `Any` absorbs both.
+def _request_searches(request_id: str) -> Select[Any]:
     return select(Job).where(
         Job.type == JobType.FIND_SOURCE,
         Job.payload["requestId"].as_string() == request_id,

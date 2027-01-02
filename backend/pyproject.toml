@@ -54,6 +54,7 @@ ignore = ["B008"]
 allowed-confusables = ["："]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]

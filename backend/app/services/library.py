@@ -162,7 +162,12 @@ def _present_file() -> Exists:
     )
 
 
-def _aggregate_select(user_id: str) -> Select[Any]:
+# Deliberately unparameterised. This is a five-column heterogeneous select, and SQLAlchemy 2.1
+# made `Select` variadic: 2.1 types this as `Select[str, int, Any, Any, datetime]` while 2.0
+# types it as `Select[Any]`. Spelling either one pins the file to one major, and
+# `sqlalchemy[asyncio]>=2.0.36` has no upper bound. A bare `Select` is accepted by both; the row
+# shape is the five `.label()` calls below.
+def _aggregate_select(user_id: str) -> Select:
     """One grouped row per series: totals plus this user's watched count and last activity."""
     return (
         select(

@@ -618,8 +618,13 @@ async def test_a_stranger_signing_a_registered_credential_id_with_their_own_key_
     """The credential id is not a secret — it travels in `allowCredentials` and in every
     assertion. Holding one must be worth nothing without the private key behind it."""
     real = SoftAuthenticator()
+    # The stored key must be the real device's actual COSE key, not a placeholder. With
+    # `b"not-the-real-key"` the server never reaches the signature at all: those bytes open
+    # with 0x6e, a CBOR text-string header, so the key decodes to a *str* and py_webauthn
+    # dies on it — which is a different refusal than the one this test claims to prove, and
+    # since 3.1.0 it is not even a refusal, it is an uncaught AttributeError.
     viewer.credentials.append(
-        Credential(credential_id=real.credential_id, public_key=b"not-the-real-key")
+        Credential(credential_id=real.credential_id, public_key=real._cose_key())
     )
     await db.commit()
 
