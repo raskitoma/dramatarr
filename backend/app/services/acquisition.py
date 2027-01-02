@@ -67,6 +67,7 @@ FREEDRAMA_SHOW_PATH = re.compile(
     r"(?:/([1-9][0-9]{0,4}))?/?"
 )
 ROUTE_FREEDRAMA = "freedrama"
+ROUTE_REELFREN = "reelfren"
 ROUTE_DRAMAFREN = "dramafren"
 
 
@@ -103,9 +104,50 @@ def freedrama_show(url: str | None) -> tuple[str, str, str] | None:
     return found.group(1).lower(), found.group(2), found.group(3)
 
 
+def reelfren_drama(url: str | None) -> tuple[str, str, str | None] | None:
+    """`(provider, id, lang)` for an HTTPS reelfren.net drama or watch URL, else None.
+
+    Accepts `https://reelfren.net/drama/{provider}/{id}[-{slug}][?lang=...]` and
+    `https://reelfren.net/watch/{provider}/{id}[-{slug}][?ep=...&lang=...]`. The leading
+    segment before `-` is the provider-scoped id; the slug is decoration.
+    """
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or host not in REELFREN_HOSTS
+        or parsed.username
+        or parsed.password
+        or port not in {None, 443}
+        or parsed.fragment
+        or "#" in url
+    ):
+        return None
+    found = REELFREN_DRAMA_PATH.fullmatch(parsed.path)
+    if not found:
+        return None
+    provider = found.group(1).lower()
+    segment = found.group(2)
+    external_id = segment.split("-", 1)[0]
+    if not external_id or not re.fullmatch(r"[A-Za-z0-9_]+", external_id):
+        return None
+    lang = explicit_language(url) if parsed.query else None
+    return provider, external_id, lang
+
+
 def source_route(url: str | None) -> str:
-    """Which engine path acquires `url`: FreeDrama for its show pages, Dramafren otherwise."""
-    return ROUTE_FREEDRAMA if freedrama_show(url) else ROUTE_DRAMAFREN
+    """Which engine path acquires `url`: ReelFren, FreeDrama, or Dramafren."""
+    if reelfren_drama(url):
+        return ROUTE_REELFREN
+    if freedrama_show(url):
+        return ROUTE_FREEDRAMA
+    return ROUTE_DRAMAFREN
 
 
 def validate_source(url: str) -> str:
@@ -114,13 +156,18 @@ def validate_source(url: str) -> str:
         port = parsed.port
     except ValueError as exc:
         raise AppError("URL_NOT_ALLOWED", "Invalid watch URL", 400) from exc
-    if (parsed.hostname or "") in FREEDRAMA_HOSTS:
+    host = (parsed.hostname or "").lower()
+    if host in FREEDRAMA_HOSTS:
         if freedrama_show(url) is None:
             raise AppError("URL_NOT_ALLOWED", "Use an HTTPS freedrama.ai show URL", 400)
         return url.strip()
+    if host in REELFREN_HOSTS:
+        if reelfren_drama(url) is None:
+            raise AppError("URL_NOT_ALLOWED", "Use an HTTPS reelfren.net drama URL", 400)
+        return url.strip()
     if (
         parsed.scheme != "https"
-        or parsed.hostname not in SOURCE_HOSTS
+        or host not in SOURCE_HOSTS
         or parsed.username
         or parsed.password
         or port not in {None, 443}
@@ -208,7 +255,7 @@ PROVIDER_HOST_ALIASES = {"mydramawave.com": "dramawave"}
 # Dramafren publishes under its own namespace maps to it; anything else is Reelfren's. Keep in
 # step with `REELFREN_HOSTS` in `downloader/src/discovery.js`.
 REELFREN_HOSTS = {"reelfren.net", "www.reelfren.net"}
-REELFREN_DRAMA_PATH = re.compile(r"/drama/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/?")
+REELFREN_DRAMA_PATH = re.compile(r"/(?:drama|watch)/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/?")
 
 # The id-only watch pages the catalogue emits (`WATCH_URL_TEMPLATE` and NetShort's
 # `watch_url_for` in `catalogue/app/sources/`), on the platform's own host. The whole final
@@ -249,11 +296,11 @@ def provider_edition(url: str | None) -> tuple[str, str] | None:
     except ValueError:
         return None
     if host in REELFREN_HOSTS:
-        found = REELFREN_DRAMA_PATH.fullmatch(parsed.path)
-        if not found:
+        rf = reelfren_drama(url)
+        if rf is None:
             return None
-        sub = found.group(1).lower()
-        return (sub if sub in PROVIDERS else "reelfren"), found.group(2)
+        sub, ext_id, _ = rf
+        return sub, ext_id
     provider = next(
         (
             name
@@ -431,6 +478,28 @@ async def resolve_direct_candidates(
     A language the request's link names outright (`?lang=pt-BR`) is the only one built: the
     search's default preferences never substitute another language for it.
     """
+    rf = reelfren_drama(row.source_url)
+    if rf is not None:
+        rf_provider, rf_id, rf_lang = rf
+        wanted = [rf_lang] if rf_lang is not None else _preferred_languages(languages)
+        return [
+            {
+                "title": row.title,
+                "url": validate_source(
+                    f"https://reelfren.net/drama/{rf_provider}/{rf_id}?"
+                    + urlencode({"lang": lang})
+                ),
+                "provider": rf_provider,
+                "language": lang,
+                "externalId": rf_id,
+                "episodes": None,
+                "idMatch": True,
+                "titleMatch": True,
+                "route": ROUTE_REELFREN,
+                "directFromCatalogue": True,
+            }
+            for lang in wanted
+        ]
     edition = _direct_edition(row.source_url) or await _catalogue_edition(session, row)
     if edition is None:
         return []
@@ -935,6 +1004,16 @@ async def handle_download_series(ctx: JobContext) -> None:
         raise AppError("REMOTE_IMPORT_FAILED", "Files published but no series indexed", 502)
     metadata_id = payload.get("titleId")
     if metadata_id is None and request is not None:
+        downloaded_ed = provider_edition(url)
+        requested_ed = provider_edition(request.source_url)
+        verified_same = (
+            bool(payload.get("directFromCatalogue"))
+            or _same_url(url, request.source_url)
+            or (downloaded_ed is not None and downloaded_ed == requested_ed)
+        )
+        if verified_same:
+            metadata_id = _catalogue_title_id(request)
+    if metadata_id is None and request is not None:
         from app.services import dramadex
 
         # Bind only by the original platform-published id, never by title similarity.
@@ -1023,7 +1102,10 @@ async def handle_download_series(ctx: JobContext) -> None:
 async def _acquire(ctx: JobContext, url: str, job_id: str) -> dict[str, Any] | None:
     """Runs one engine acquisition, mirroring its progress; returns the completion event."""
     done: dict[str, Any] | None = None
-    async for event in engine_events(ctx, "acquire", {"url": url, "jobId": job_id}):
+    acquire_body: dict[str, Any] = {"url": url, "jobId": job_id}
+    if ctx.job.payload and ctx.job.payload.get("title"):
+        acquire_body["title"] = ctx.job.payload["title"]
+    async for event in engine_events(ctx, "acquire", acquire_body):
         if event.get("kind") == "complete":
             done = event
         else:

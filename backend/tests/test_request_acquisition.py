@@ -554,7 +554,7 @@ async def test_dramadex_card_id_is_stored_on_the_request(db, viewer_user, monkey
 @pytest.mark.parametrize(
     "source_url,poster_url",
     [
-        ("https://reelfren.net/drama/reelygo/20742", None),
+        ("https://example.com/drama/reelygo/20742", None),
         ("https://www.goodshort.com/drama/the-dragon-king-31000123456", None),
         ("https://www.reelshort.com/movie/abc", None),
     ],
@@ -642,7 +642,7 @@ async def test_refresh_runs_a_real_search_instead_of_the_catalogue_pages(
 
 def test_provider_edition_reads_reelfren_and_dramafren_accepts_its_namespace():
     assert acquisition.provider_edition("https://reelfren.net/drama/reelygo/20742") == (
-        "reelfren",
+        "reelygo",
         "20742",
     )
     assert acquisition.provider_edition("https://www.reelfren.net/drama/ReelShort/abc/") == (
@@ -677,7 +677,7 @@ async def test_timed_out_search_with_partial_candidates_awaits_review(
         }
 
     monkeypatch.setattr(service, "engine_events", events)
-    job = await _approved_search(db, series_request, source_url="https://reelfren.net/drama/x/1")
+    job = await _approved_search(db, series_request, source_url="https://example.com/drama/x/1")
     await service.handle_find_source(_ctx(db, job))
     assert seen["timeout"] == get_settings().discovery_timeout_seconds == 900
     assert seen["body"]["jobId"] == job.id
@@ -693,7 +693,7 @@ async def test_timed_out_search_without_candidates_fails(db, series_request, mon
         yield {"kind": "complete", "candidates": [], "errors": [], "timedOut": True}
 
     monkeypatch.setattr(service, "engine_events", events)
-    job = await _approved_search(db, series_request, source_url="https://reelfren.net/drama/x/1")
+    job = await _approved_search(db, series_request, source_url="https://example.com/drama/x/1")
     with pytest.raises(AppError, match="search failed"):
         await service.handle_find_source(_ctx(db, job))
     assert job.payload["acquisition"]["stage"] == "search_failed"

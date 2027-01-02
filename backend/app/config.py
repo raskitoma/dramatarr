@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     queue_concurrency: int = Field(default=2, ge=1, le=8)
     catalogue_url: str = ""
     catalogue_key: str = ""
+    # Use reelfren.net as the primary download source for FreeDrama-indexed titles
+    # (Melolo, BlinkDrama), keeping freedrama.ai as fallback.
+    reelfren_primary_for_freedrama: bool = True
+    # Use reelfren.net search as primary discovery for all other providers (Dramafren fallback).
+    reelfren_discovery_primary: bool = False
 
     # --- Public identity ------------------------------------------------------------------
     public_url: str = "http://localhost:8080"

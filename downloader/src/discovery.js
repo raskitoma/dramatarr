@@ -37,10 +37,54 @@ function parseFreedramaUrl(raw) {
 function isFreedramaUrl(raw) {
   return parseFreedramaUrl(raw) !== null;
 }
+// ReelFren (reelfren.net) hosts ReelyGo, BlinkDrama, Melolo and 60+ other providers.
+// `/drama/{provider}/{id}[-{slug}]` and `/watch/{provider}/{id}[-{slug}]` are accepted.
+const REELFREN_ORIGIN = 'https://reelfren.net';
+const REELFREN_HOSTS = new Set(['reelfren.net', 'www.reelfren.net']);
+const REELFREN_DRAMA_PATH = /^\/(?:drama|watch)\/([a-z0-9_-]+)\/([A-Za-z0-9_-]+)\/?$/i;
+const REELFREN_LANG_TAG = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/i;
+
+/**
+ * The parts of a reelfren.net drama or watch URL, or null for anything else.
+ * @param {string} raw
+ * @returns {{provider: string, id: string, slug: string|null, lang: string|null, episode: number|null, canonical: string}|null}
+ */
+function parseReelfrenUrl(raw) {
+  let url;
+  try { url = new URL(String(raw)); } catch { return null; }
+  if (url.protocol !== 'https:' || !REELFREN_HOSTS.has(url.hostname.toLowerCase()) || url.username || url.password
+    || (url.port && url.port !== '443') || url.hash) return null;
+  const found = REELFREN_DRAMA_PATH.exec(url.pathname);
+  if (!found) return null;
+  const provider = found[1].toLowerCase();
+  const segment = found[2];
+  const dash = segment.indexOf('-');
+  const id = dash > 0 ? segment.slice(0, dash) : segment;
+  const slug = dash > 0 ? segment.slice(dash + 1) || null : null;
+  if (!id || !/^[A-Za-z0-9_]+$/.test(id)) return null;
+  let lang = null;
+  const rawLang = url.searchParams.get('lang');
+  if (rawLang !== null) {
+    const cleanLang = rawLang.trim().toLowerCase().replace(/_/g, '-');
+    if (REELFREN_LANG_TAG.test(cleanLang)) lang = cleanLang;
+  }
+  const rawEp = url.searchParams.get('ep');
+  const epNum = rawEp !== null ? Number(rawEp) : null;
+  const episode = Number.isInteger(epNum) && epNum > 0 ? epNum : null;
+  const canonical = `${REELFREN_ORIGIN}/drama/${provider}/${id}${lang ? `?lang=${encodeURIComponent(lang)}` : ''}`;
+  return { provider, id, slug, lang, episode, canonical };
+}
+function isReelfrenUrl(raw) {
+  return parseReelfrenUrl(raw) !== null;
+}
 function validateWatchUrl(raw) {
   const url = new URL(raw);
   if (FREEDRAMA_HOSTS.has(url.hostname)) {
     if (!parseFreedramaUrl(raw)) throw new Error('Use an HTTPS freedrama.ai show URL.');
+    return url;
+  }
+  if (REELFREN_HOSTS.has(url.hostname.toLowerCase())) {
+    if (!parseReelfrenUrl(raw)) throw new Error('Use an HTTPS reelfren.net drama URL.');
     return url;
   }
   if (url.protocol !== 'https:' || !HOSTS.has(url.hostname) || url.username || url.password || (url.port && url.port !== '443')) {
@@ -48,10 +92,6 @@ function validateWatchUrl(raw) {
   }
   return url;
 }
-// Reelfren's own site. `/drama/{subprovider}/{id}` names the platform it mirrors; a platform
-// Dramafren publishes under its own namespace is searched there, anything else on Reelfren's.
-const REELFREN_HOSTS = new Set(['reelfren.net', 'www.reelfren.net']);
-const REELFREN_DRAMA_PATH = /^\/drama\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)\/?$/;
 function sourceProvider(raw) {
   try {
     const url = new URL(raw);
@@ -368,4 +408,4 @@ async function runSearch(page, options, waitForChallenge, {state, limits, deadli
   }
   return searchSummary(state, options, false);
 }
-module.exports = { PROVIDERS, validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery, discoveryLimits, providerFailure };
+module.exports = { PROVIDERS, REELFREN_ORIGIN, validateWatchUrl, isFreedramaUrl, parseFreedramaUrl, isReelfrenUrl, parseReelfrenUrl, sourceProvider, classifyCandidates, searchWithPage, resolveLanguage, navigateDiscovery, discoveryLimits, providerFailure };

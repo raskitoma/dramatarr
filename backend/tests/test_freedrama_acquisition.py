@@ -244,6 +244,7 @@ def _freedrama_candidate(url=SHOW, **extra):
 
 
 async def test_freedrama_request_routes_to_freedrama(db, viewer_user, monkeypatch):
+    monkeypatch.setattr(get_settings(), "reelfren_primary_for_freedrama", False)
     row = await _request(db, viewer_user, CATALOGUE_URL)
     job, downloads, messages, seen = await _run_search(
         db, row, monkeypatch, [_freedrama_candidate()]
@@ -261,6 +262,7 @@ async def test_freedrama_request_routes_to_freedrama(db, viewer_user, monkeypatc
 async def test_freedrama_request_never_takes_another_title_or_a_dramafren_result(
     db, viewer_user, monkeypatch
 ):
+    monkeypatch.setattr(get_settings(), "reelfren_primary_for_freedrama", False)
     row = await _request(db, viewer_user, CATALOGUE_URL)
     job, downloads, _, _ = await _run_search(
         db,
