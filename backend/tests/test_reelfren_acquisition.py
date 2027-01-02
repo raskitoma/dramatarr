@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import pytest
 from sqlalchemy import select
 
@@ -35,7 +37,7 @@ def test_reelfren_drama_url_parsing(url, expected):
     if expected is not None:
         assert acquisition.source_route(url) == acquisition.ROUTE_REELFREN
         assert acquisition.validate_source(url) == url
-    elif "reelfren.net" in url:
+    elif (urlsplit(url).hostname or "").endswith("reelfren.net"):
         with pytest.raises(AppError):
             acquisition.validate_source(url)
 
@@ -209,7 +211,7 @@ async def test_general_reelfren_discovery_primary_flag_falls_back_to_dramafren(
 
     assert calls == ["reelfren", None]
     assert len(job.payload["candidates"]) == 1
-    assert "dramafren.org" in job.payload["candidates"][0]["url"]
+    assert (urlsplit(job.payload["candidates"][0]["url"]).hostname or "").endswith(".dramafren.org")
 
 
 
