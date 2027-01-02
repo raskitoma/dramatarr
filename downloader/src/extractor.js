@@ -1221,6 +1221,7 @@ async function extractDramaVideoUris(url, options = {}) {
 
 module.exports = {
   extractDramaVideoUris,
+  clearProfileLocks,
   getBrowserCandidates,
   getChromeExecutablePath,
   cleanTitle,

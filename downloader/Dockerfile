@@ -90,8 +90,10 @@ COPY . .
 
 # World-writable so the container can also be run as an unprivileged uid via
 # compose's `user:` (e.g. user: "1000:1000") without any entrypoint gymnastics.
-RUN mkdir -p /app/downloads /app/.chrome-profile /app/.home \
-    && chmod 777 /app/downloads /app/.chrome-profile /app/.home
+# The FreeDrama mount point must exist in the image too: a fresh named volume copies its
+# ownership and mode, so without it the volume would be root-owned and unwritable.
+RUN mkdir -p /app/downloads /app/.chrome-profile /app/.chrome-profile-freedrama /app/.home \
+    && chmod 777 /app/downloads /app/.chrome-profile /app/.chrome-profile-freedrama /app/.home
 ENV HOME=/app/.home
 
 # Xvfb gives Chrome a virtual display, so it runs *headful* with no physical

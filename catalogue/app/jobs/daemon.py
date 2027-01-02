@@ -80,6 +80,11 @@ SCHEDULE: tuple[Scheduled, ...] = (
     # runs fail as challenged (by design -- see app/sources/reelfren.py). Disable
     # the source in the console rather than deleting these lines.
     Scheduled("reelygo", JobType.INCREMENTAL),
+    # FreeDrama-hosted. Its listing is popularity-ordered, so every pass walks
+    # every listing page (BlinkDrama 186, Melolo 19, at 1.5s) and INCREMENTAL
+    # saves only the detail fetches for titles already fresh.
+    Scheduled("blinkdrama", JobType.INCREMENTAL),
+    Scheduled("melolo", JobType.INCREMENTAL),
     # Weekly full passes, on separate days so two multi-hour crawls never share
     # a night. Tuesday, Thursday and Saturday are arbitrary but fixed -- what
     # matters is that they do not collide with each other or with the Monday
@@ -89,6 +94,10 @@ SCHEDULE: tuple[Scheduled, ...] = (
     Scheduled("goodshort", JobType.FULL_CATALOG, weekday=5),
     # Wednesday: the first free night. ~2,644 detail pages at 1 req/s.
     Scheduled("reelygo", JobType.FULL_CATALOG, weekday=2),
+    # The two remaining free nights. Friday: Melolo, ~911 detail pages.
+    # Sunday: BlinkDrama, ~9,260 detail pages at 1.5s -- about four hours.
+    Scheduled("melolo", JobType.FULL_CATALOG, weekday=4),
+    Scheduled("blinkdrama", JobType.FULL_CATALOG, weekday=6),
     # Weekly, not daily: the roster is 229 curated pages that change slowly,
     # and it is the expensive job in this list. Monday.
     Scheduled("reelshort", JobType.ACTOR_ROSTER, weekday=0),

@@ -976,7 +976,9 @@ async function downloadDramaEpisodes(dramaData, options = {}) {
   await writeSeriesMetadata(targetDir, metadataFacts);
 
   const highestEpisode = episodes.reduce((max, episode, index) => Math.max(max, Number(episode.episode) || index + 1), 0);
-  const padLength = Math.max(2, String(highestEpisode).length);
+  // A caller downloading one episode at a time (FreeDrama, whose signed links expire in
+  // minutes) passes the series-wide width so Episode_07 and Episode_100 stay consistent.
+  const padLength = Math.max(2, String(highestEpisode).length, Number(options.episodeNumberWidth) || 0);
 
   let completed = 0;
   let failed = 0;
