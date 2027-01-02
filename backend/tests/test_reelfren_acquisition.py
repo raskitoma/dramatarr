@@ -37,7 +37,7 @@ def test_reelfren_drama_url_parsing(url, expected):
     if expected is not None:
         assert acquisition.source_route(url) == acquisition.ROUTE_REELFREN
         assert acquisition.validate_source(url) == url
-    elif (urlsplit(url).hostname or "").endswith("reelfren.net"):
+    elif urlsplit(url).hostname in {"reelfren.net", "www.reelfren.net"}:
         with pytest.raises(AppError):
             acquisition.validate_source(url)
 
