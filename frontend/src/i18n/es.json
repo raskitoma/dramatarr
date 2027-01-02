@@ -371,7 +371,7 @@
     },
     "queue": {
       "title": "Cola de trabajos",
-      "hint": "Los trabajos se ejecutan de a uno, en orden.",
+      "hint": "Los trabajos se procesan en orden; pueden correr varios a la vez.",
       "empty": "No hay trabajos en la cola.",
       "running": "En ejecución",
       "queued": "En espera",
@@ -379,7 +379,7 @@
       "pause": "Pausar cola",
       "resume": "Reanudar cola",
       "paused": "Cola pausada",
-      "pausedHint": "Termina el trabajo actual y no toma más.",
+      "pausedHint": "Termina los trabajos en curso y no toma más.",
       "cancel": "Cancelar",
       "cancelConfirm": "¿Cancelar este trabajo?",
       "cancelJobFor": "Cancelar el trabajo de {{type}}",

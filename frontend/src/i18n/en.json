@@ -371,7 +371,7 @@
     },
     "queue": {
       "title": "Job queue",
-      "hint": "Jobs run one at a time, in order.",
+      "hint": "Jobs run in order; multiple jobs can run in parallel.",
       "empty": "The queue is empty.",
       "running": "Running",
       "queued": "Waiting",

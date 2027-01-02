@@ -248,3 +248,23 @@ it('refetches the stats after their first load when a download finishes during i
   expect(calls('/admin/stats')).toBe(2)
   expect(screen.getByTestId('stats').textContent).toBe('ready')
 })
+
+it('updates a parallel active job in QueueState.active on job.progress', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><Probe /></QueryClientProvider>)
+  const job1 = { ...finished('find_source'), id: 'job-1', status: 'running' as const, progressPercent: 10 }
+  const job2 = { ...finished('find_source'), id: 'job-2', status: 'running' as const, progressPercent: 20 }
+  client.setQueryData(adminKeys.queue(), {
+    paused: false,
+    running: true,
+    queuedCount: 1,
+    current: job1,
+    active: [job1, job2],
+    maxConcurrency: 2,
+  })
+  const stream = FakeEventSource.opened[0]!
+  act(() => stream.emit('job.progress', { ...job2, progressPercent: 80 }))
+  const state = client.getQueryData<{ current: { progressPercent: number } | null; active?: Array<{ id: string; progressPercent: number }> }>(adminKeys.queue())
+  expect(state?.current?.progressPercent).toBe(10)
+  expect(state?.active?.find((j) => j.id === 'job-2')?.progressPercent).toBe(80)
+})

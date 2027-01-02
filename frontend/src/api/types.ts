@@ -442,6 +442,8 @@ export interface QueueState {
   running: boolean
   queuedCount: number
   current: Job | null
+  active?: Job[]
+  maxConcurrency?: number
 }
 
 export interface UnmatchedFile {
