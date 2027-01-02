@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     # Hard ceiling on one Dramafren search, keepalives included. The engine stops itself at
     # DISCOVERY_MAX_DURATION_MS (10 min) and returns partial results; this catches the rest.
     discovery_timeout_seconds: int = 900
+    # Number of queued jobs the in-process worker may execute concurrently.
+    queue_concurrency: int = Field(default=2, ge=1, le=8)
     catalogue_url: str = ""
     catalogue_key: str = ""
 

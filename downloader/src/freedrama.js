@@ -1,4 +1,5 @@
 'use strict';
+const { markBrowserProfileActive, markBrowserProfileInactive } = require('./profile-pool');
 
 /**
  * FreeDrama (freedrama.ai) acquisition: BlinkDrama and Melolo titles.
@@ -660,14 +661,22 @@ async function launchFreedramaBrowser({ userDataDir, headless, onProgress }) {
     customConfig: {}
   };
   if (chromePath) connectOptions.customConfig.chromePath = chromePath;
+  let activeDir = null;
   if (userDataDir) {
     fs.mkdirSync(userDataDir, { recursive: true });
+    await extractor.killStaleProfileChrome(userDataDir);
     extractor.clearProfileLocks(userDataDir);
     connectOptions.customConfig.userDataDir = userDataDir;
+    activeDir = userDataDir;
+    markBrowserProfileActive(activeDir);
   }
   try {
     return await connect(connectOptions);
   } catch (err) {
+    if (activeDir) {
+      markBrowserProfileInactive(activeDir);
+      await extractor.killStaleProfileChrome(activeDir);
+    }
     if (!connectOptions.customConfig.userDataDir) throw err;
     // Same recovery as extractor.js. A throwaway profile is signed out, so locked episodes
     // then stop with login_required instead of silently succeeding.
@@ -840,6 +849,7 @@ async function acquireFreedramaSeries(url, options = {}) {
     return result;
   } finally {
     await Promise.resolve(browser && browser.close && browser.close()).catch(() => {});
+    if (userDataDir) markBrowserProfileInactive(userDataDir);
   }
 }
 
@@ -858,6 +868,7 @@ async function checkFreedramaSession(options = {}) {
     return { signedIn: Boolean(state && state.signedIn), providers: state ? state.providers : [], profile: userDataDir || null };
   } finally {
     await Promise.resolve(browser && browser.close && browser.close()).catch(() => {});
+    if (userDataDir) markBrowserProfileInactive(userDataDir);
   }
 }
 

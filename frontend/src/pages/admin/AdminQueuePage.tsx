@@ -172,7 +172,12 @@ export function AdminQueuePage() {
   }, [])
 
   const paused = queueQuery.data?.paused ?? false
-  const current = queueQuery.data?.current ?? null
+  const activeJobs =
+    queueQuery.data?.active && queueQuery.data.active.length > 0
+      ? queueQuery.data.active
+      : queueQuery.data?.current
+        ? [queueQuery.data.current]
+        : []
   const waiting = waitingQuery.data?.items ?? []
   // Queued and running jobs have their own regions above; the history must not repeat them.
   const history = (historyQuery.data?.items ?? []).filter((job) => isTerminalJob(job.status))
@@ -193,18 +198,19 @@ export function AdminQueuePage() {
     reorderMutation.mutate({ jobId: job.id, priority: next.priority + 1 })
   }
 
-  const nothingPending = current === null && waiting.length === 0
+  const nothingPending = activeJobs.length === 0 && waiting.length === 0
 
   /* Computed rather than constant: the "running" heading only exists while something is
      running, and an index that links to a heading which is not on the page is worse than no
      index. With nothing running this drops to two entries and still earns its column. */
+  const hasRunning = activeJobs.length > 0
   const sections = useMemo(
     () => [
-      ...(current ? [{ id: 'queue-running', labelKey: 'admin.queue.running' }] : []),
+      ...(hasRunning ? [{ id: 'queue-running', labelKey: 'admin.queue.running' }] : []),
       { id: 'queue-waiting', labelKey: 'admin.queue.queued' },
       { id: 'queue-history', labelKey: 'admin.queue.history' },
     ],
-    [current],
+    [hasRunning],
   )
 
   return (
@@ -239,30 +245,36 @@ export function AdminQueuePage() {
       ) : null}
 
       <TocLayout sections={sections} labelKey="admin.queue.tocLabel">
-      {current ? (
+      {hasRunning ? (
         <section className={styles.section} aria-labelledby="queue-running">
-          <h2 className={styles.sectionTitle} id="queue-running">
-            {t('admin.queue.running')}
-          </h2>
+          <div className={styles.sectionHead}>
+            <h2 className={styles.sectionTitle} id="queue-running">
+              {t('admin.queue.running')}
+            </h2>
+            <span className={styles.count}>{activeJobs.length}</span>
+          </div>
           <ul className={styles.list}>
-            <JobRow
-              job={current}
-              live
-              expanded={expandedId === current.id}
-              onToggleExpand={toggleExpand}
-              actions={
-                <IconButton
-                  variant="danger"
-                  label={t('admin.queue.cancelJobFor', {
-                    type: t(`admin.jobType.${current.type}`),
-                  })}
-                  onClick={() => setCancelId(current.id)}
-                  disabled={current.cancelRequested}
-                >
-                  <CloseIcon />
-                </IconButton>
-              }
-            />
+            {activeJobs.map((job) => (
+              <JobRow
+                key={job.id}
+                job={job}
+                live
+                expanded={expandedId === job.id}
+                onToggleExpand={toggleExpand}
+                actions={
+                  <IconButton
+                    variant="danger"
+                    label={t('admin.queue.cancelJobFor', {
+                      type: t(`admin.jobType.${job.type}`),
+                    })}
+                    onClick={() => setCancelId(job.id)}
+                    disabled={job.cancelRequested}
+                  >
+                    <CloseIcon />
+                  </IconButton>
+                }
+              />
+            ))}
           </ul>
         </section>
       ) : null}

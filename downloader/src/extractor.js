@@ -9,6 +9,7 @@ const { connect } = require('puppeteer-real-browser');
 const { assertSafeUrl, DEFAULT_USER_AGENT } = require('./net');
 const { logEvent } = require('./log');
 const flareSolverr = require('./flaresolverr');
+const { isBrowserProfileActive, markBrowserProfileActive, markBrowserProfileInactive } = require('./profile-pool');
 const { applyCachedClearance } = flareSolverr;
 
 const MEDIA_URL_PATTERN = /\.(m3u8|mp4|ts)(\?|#|$)/i;
@@ -163,6 +164,7 @@ function isAlive(pid) {
  */
 async function killStaleProfileChrome(userDataDir, options = {}) {
   if (!userDataDir) return false;
+  if (!options.force && isBrowserProfileActive(userDataDir)) return false;
   const { graceMs = 3000, inspect = inspectProcess } = options;
   const pidFile = path.join(userDataDir, 'chrome.pid');
   let raw;
@@ -1218,6 +1220,8 @@ async function extractDramaVideoUris(url, options = {}) {
   let page;
 
   const launchStarted = Date.now();
+  const activeDir = connectOptions.customConfig.userDataDir || null;
+  if (activeDir) markBrowserProfileActive(activeDir);
   try {
     ({ page, browser } = await connect(connectOptions));
     logEvent('browser_launch', { userDataDir, outcome: 'ok', durationMs: Date.now() - launchStarted });
@@ -1225,10 +1229,14 @@ async function extractDramaVideoUris(url, options = {}) {
     logEvent('browser_launch', { userDataDir, outcome: 'error', reason: err.message, durationMs: Date.now() - launchStarted });
     // A corrupt or locked profile must never permanently break the service, so
     // fall back to a throwaway one. The only cost is re-solving the challenge.
-    if (!connectOptions.customConfig.userDataDir) throw launchError(err, chromePath);
+    if (!connectOptions.customConfig.userDataDir) {
+      if (activeDir) markBrowserProfileInactive(activeDir);
+      throw launchError(err, chromePath);
+    }
 
     // A launch that timed out can leave its Chrome running on the profile. Stop it
     // before starting another, or two browsers end up running side by side.
+    if (activeDir) markBrowserProfileInactive(activeDir);
     await killStaleProfileChrome(connectOptions.customConfig.userDataDir);
     logEvent('browser_profile_fallback', { userDataDir: connectOptions.customConfig.userDataDir, reason: err.message });
     onProgress({
@@ -1437,6 +1445,7 @@ async function extractDramaVideoUris(url, options = {}) {
     };
   } finally {
     await browser.close().catch(() => {});
+    if (activeDir) markBrowserProfileInactive(activeDir);
   }
 }
 

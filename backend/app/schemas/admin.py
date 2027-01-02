@@ -66,6 +66,8 @@ class QueueStateOut(APIModel):
     running: bool
     queued_count: int
     current: JobOut | None = None
+    active: list[JobOut] = Field(default_factory=list)
+    max_concurrency: int = 2
 
 
 class DeletedOut(APIModel):

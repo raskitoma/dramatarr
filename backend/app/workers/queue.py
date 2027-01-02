@@ -1,9 +1,9 @@
-"""The serialized job queue.
+"""The bounded-concurrency job queue.
 
-One asyncio task, one job at a time. That is a hard requirement, not a tunable: scans,
-metadata refreshes and ffmpeg runs all contend for the same NAS mount, the same SQLite file
-and the same TMDB rate limit, and a serial queue is the only shape where progress reporting
-and cooperative cancellation stay honest.
+Runs up to ``DRAMATARR_QUEUE_CONCURRENCY`` jobs in parallel (default 2) while keeping the
+remaining jobs queued in FIFO priority order. Each running job gets its own control and work
+database sessions, its own cancel watchdog, and its own entry in ``queue_snapshot()`` so
+progress reporting and cooperative cancellation stay accurate per job.
 
 Sessions: the worker keeps a *control* session for the job row (status, progress, logs) and
 hands the handler a separate *work* session. Control writes therefore survive a handler
@@ -25,6 +25,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_sessionmaker
 from app.errors import AppError
 from app.models import Job, JobLog, JobStatus, JobType, LogLevel, Series
@@ -120,12 +121,16 @@ async def queue_snapshot(session: AsyncSession) -> dict[str, Any]:
         select(func.count()).select_from(Job).where(Job.status == JobStatus.QUEUED)
     )
     worker = get_worker()
-    current = worker.current_payload if worker is not None else None
+    active = worker.active_payloads if worker is not None else []
+    current = active[0] if active else None
+    max_concurrency = worker.concurrency if worker is not None else get_settings().queue_concurrency
     return {
         "paused": paused,
-        "running": current is not None,
+        "running": bool(active),
         "queuedCount": int(queued or 0),
         "current": current,
+        "active": active,
+        "maxConcurrency": max_concurrency,
     }
 
 
@@ -181,19 +186,31 @@ async def enqueue(
 # --- Claiming --------------------------------------------------------------------------------
 
 
-async def claim_next_job(session: AsyncSession) -> Job | None:
+LIBRARY_EXCLUSIVE_ALL = frozenset({
+    JobType.LIBRARY_RENAME.value,
+    JobType.LIBRARY_SCAN.value,
+    JobType.DOWNLOAD_SERIES.value,
+    JobType.REMOTE_IMPORT.value,
+})
+LIBRARY_SCAN_OR_RENAME = frozenset({JobType.LIBRARY_SCAN.value, JobType.LIBRARY_RENAME.value})
+
+
+async def claim_next_job(
+    session: AsyncSession, *, exclude_types: set[str] | frozenset[str] | None = None
+) -> Job | None:
     """Move the oldest eligible QUEUED job to RUNNING and return it, or None.
 
     Eligible means `status == queued` and `next_attempt_at` is null or already past. Order is
     `priority` ascending then `created_at` ascending, which is exactly the index on `jobs`.
-    Claiming is a transaction of its own: it commits before returning, so a claimed job is
-    never left invisible to a concurrent claimant.
+    Uses `BEGIN IMMEDIATE` on SQLite and `FOR UPDATE SKIP LOCKED` on Postgres, plus a
+    compare-and-swap UPDATE on status so concurrent claimants never double-claim a row.
     """
-    now = utcnow()
-    await _begin_immediate(session)
+    sqlite = _is_sqlite(session)
+    for _ in range(3):
+        now = utcnow()
+        await _begin_immediate(session)
 
-    candidate = (
-        await session.execute(
+        stmt = (
             select(Job)
             .where(
                 Job.status == JobStatus.QUEUED,
@@ -202,38 +219,42 @@ async def claim_next_job(session: AsyncSession) -> Job | None:
             .order_by(Job.priority.asc(), Job.created_at.asc())
             .limit(1)
         )
-    ).scalar_one_or_none()
+        if exclude_types:
+            stmt = stmt.where(Job.type.notin_(exclude_types))
+        if not sqlite:
+            stmt = stmt.with_for_update(skip_locked=True)
 
-    if candidate is None:
-        await session.rollback()
-        return None
+        candidate = (await session.execute(stmt)).scalar_one_or_none()
 
-    # Compare-and-swap on status: even if two claimants ever raced past the lock, only
-    # one of them can move the row out of QUEUED.
-    result = cast(
-        "CursorResult[Any]",
-        await session.execute(
-            update(Job)
-            .where(Job.id == candidate.id, Job.status == JobStatus.QUEUED)
-            .values(
-                status=JobStatus.RUNNING,
-                started_at=now,
-                finished_at=None,
-                next_attempt_at=None,
-                error=None,
-                progress_percent=0.0,
-                progress_message="",
-                attempts=Job.attempts + 1,
-            )
-        ),
-    )
-    if result.rowcount != 1:  # pragma: no cover - lost race
-        await session.rollback()
-        return None
+        if candidate is None:
+            await session.rollback()
+            return None
 
-    await session.commit()
-    await session.refresh(candidate)
-    return candidate
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                update(Job)
+                .where(Job.id == candidate.id, Job.status == JobStatus.QUEUED)
+                .values(
+                    status=JobStatus.RUNNING,
+                    started_at=now,
+                    finished_at=None,
+                    next_attempt_at=None,
+                    error=None,
+                    progress_percent=0.0,
+                    progress_message="",
+                    attempts=Job.attempts + 1,
+                )
+            ),
+        )
+        if result.rowcount != 1:  # pragma: no cover - lost race
+            await session.rollback()
+            continue
+
+        await session.commit()
+        await session.refresh(candidate)
+        return candidate
+    return None
 
 
 # --- Job context -----------------------------------------------------------------------------
@@ -328,7 +349,7 @@ class JobContext:
 
         event = job_event_payload(self.job, self.series_title)
         if self._worker is not None:
-            self._worker._current_payload = event
+            self._worker.update_active_payload(self._job_id, event)
         await publish(JOB_PROGRESS, event)
 
     async def log(self, level: str, message: str) -> None:
@@ -367,17 +388,25 @@ class JobContext:
 
 
 class QueueWorker:
-    def __init__(self, *, idle_interval: float = IDLE_INTERVAL_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        idle_interval: float = IDLE_INTERVAL_SECONDS,
+        concurrency: int | None = None,
+    ) -> None:
         self.idle_interval = idle_interval
+        resolved = concurrency if concurrency is not None else get_settings().queue_concurrency
+        self.concurrency = max(1, int(resolved))
         self._task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
         self._stopping = False
-        self._current: JobContext | None = None
-        self._current_payload: dict[str, Any] | None = None
-        self._current_title: str | None = None
+        self._active_contexts: dict[str, JobContext] = {}
+        self._active_payloads: dict[str, dict[str, Any]] = {}
+        self._active_titles: dict[str, str | None] = {}
+        self._active_types: dict[str, str] = {}
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._claim_lock = asyncio.Lock()
         self._paused_state: bool | None = None
-
-    # --- State ----------------------------------------------------------------------------
 
     @property
     def is_stopping(self) -> bool:
@@ -389,24 +418,33 @@ class QueueWorker:
 
     @property
     def current_job_id(self) -> str | None:
-        return self._current.job.id if self._current is not None else None
+        return next(iter(self._active_contexts), None)
 
     @property
     def current_payload(self) -> dict[str, Any] | None:
-        return self._current_payload
+        return next(iter(self._active_payloads.values()), None)
+
+    @property
+    def active_job_ids(self) -> list[str]:
+        return list(self._active_payloads.keys())
+
+    @property
+    def active_payloads(self) -> list[dict[str, Any]]:
+        return list(self._active_payloads.values())
+
+    def update_active_payload(self, job_id: str, payload: dict[str, Any]) -> None:
+        if job_id in self._active_payloads:
+            self._active_payloads[job_id] = payload
 
     def wake(self) -> None:
         self._wake.set()
 
     def request_cancel(self, job_id: str) -> bool:
-        """In-process shortcut so an admin's cancel lands immediately instead of waiting for
-        the database poll. The DB flag remains the source of truth."""
-        if self._current is not None and self._current.job.id == job_id:
-            self._current.mark_cancelled()
+        ctx = self._active_contexts.get(job_id)
+        if ctx is not None:
+            ctx.mark_cancelled()
             return True
         return False
-
-    # --- Lifecycle ------------------------------------------------------------------------
 
     def start(self) -> None:
         if self.is_running:
@@ -417,25 +455,47 @@ class QueueWorker:
     async def stop(self, *, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
         self._stopping = True
         self._wake.set()
+        deadline = time.monotonic() + grace
         task = self._task
-        if task is None:
-            return
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=grace)
-        except TimeoutError:
-            log.warning("queue worker still busy after %.0fs; cancelling", grace)
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            # First wait for the dispatcher loop to exit so no new slot can be spawned
+            # after we snapshot active slot tasks.
+            if task is not None and not task.done():
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=rem)
+                except TimeoutError:
+                    log.warning("queue dispatcher still busy after %.0fs; cancelling", grace)
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+            slot_tasks = [t for t in self._active_tasks.values() if not t.done()]
+            if slot_tasks:
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(asyncio.gather(*slot_tasks, return_exceptions=True)),
+                        timeout=rem,
+                    )
+                except TimeoutError:
+                    log.warning("queue worker still busy after %.0fs; cancelling", grace)
+                    for t in slot_tasks:
+                        if not t.done():
+                            t.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.gather(*slot_tasks, return_exceptions=True)
         except asyncio.CancelledError:  # pragma: no cover - shutdown races
-            task.cancel()
+            if task is not None and not task.done():
+                task.cancel()
+            for t in list(self._active_tasks.values()):
+                if not t.done():
+                    t.cancel()
             raise
         except Exception:  # pragma: no cover - the loop already logs its own failures
             log.exception("queue worker exited with an error")
         finally:
             self._task = None
-
-    # --- Main loop ------------------------------------------------------------------------
 
     async def _run(self) -> None:
         try:
@@ -450,8 +510,6 @@ class QueueWorker:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # The worker outliving every failure is the point; a job that explodes in
-                # an unexpected place must not take the queue with it.
                 log.exception("queue worker tick failed")
                 await asyncio.sleep(1.0)
             if not worked and not self._stopping:
@@ -466,6 +524,9 @@ class QueueWorker:
             self._wake.clear()
 
     async def _tick(self) -> bool:
+        if len(self._active_tasks) >= self.concurrency:
+            return False
+
         async with get_sessionmaker()() as ctl:
             paused = await SettingsService(ctl).get_bool("queue.paused", False)
             if paused != self._paused_state:
@@ -474,28 +535,72 @@ class QueueWorker:
             if paused:
                 return False
 
-            job = await claim_next_job(ctl)
+            async with self._claim_lock:
+                if len(self._active_tasks) >= self.concurrency or self._stopping:
+                    return False
+                excluded = self._excluded_job_types()
+                job = await claim_next_job(ctl, exclude_types=excluded or None)
             if job is None:
                 return False
-            try:
-                await self._run_job(ctl, job)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                # A claimed job must never be left RUNNING, even if the failure came from
-                # the bookkeeping around the handler rather than the handler itself.
-                log.exception("job %s left the runner unexpectedly", _job_identity(job))
-                self._current = None
-                with suppress(Exception):
-                    await self._fail(ctl, job, exc)
-                self._current_payload = None
+
+            if self._stopping:
+                await self._requeue(ctl, job, "Interrupted by shutdown")
+                return False
+
+            self._active_types[job.id] = job.type
+            self._active_payloads[job.id] = job_event_payload(job, None)
+
+            slot_task = asyncio.create_task(
+                self._run_slot(job.id), name=f"dramatarr-job-{job.id[:8]}"
+            )
+            self._active_tasks[job.id] = slot_task
+            slot_task.add_done_callback(lambda _t, jid=job.id: self._on_slot_done(jid))
             return True
 
-    # --- Claiming -------------------------------------------------------------------------
+    def _on_slot_done(self, job_id: str) -> None:
+        self._active_tasks.pop(job_id, None)
+        self.wake()
+
+    async def _run_slot(self, job_id: str) -> None:
+        try:
+            async with get_sessionmaker()() as ctl:
+                job = await ctl.get(Job, job_id)
+                if job is None:  # pragma: no cover - row deleted between claim and load
+                    return
+                try:
+                    await self._run_job(ctl, job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.exception("job %s left the runner unexpectedly", _job_identity(job))
+                    self._active_contexts.pop(job_id, None)
+                    with suppress(Exception):
+                        await self._fail(ctl, job, exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("job %s failed during slot initialization", job_id)
+            with suppress(Exception):
+                await self._force_terminal(None, _describe(exc), job_id=job_id)
+        finally:
+            self._clear_active(job_id)
+
+    def _clear_active(self, job_id: str) -> None:
+        self._active_contexts.pop(job_id, None)
+        self._active_payloads.pop(job_id, None)
+        self._active_titles.pop(job_id, None)
+        self._active_types.pop(job_id, None)
+
+    def _excluded_job_types(self) -> set[str]:
+        active = set(self._active_types.values())
+        excluded: set[str] = set()
+        if active & LIBRARY_SCAN_OR_RENAME:
+            excluded.update(LIBRARY_EXCLUSIVE_ALL)
+        if active & {JobType.DOWNLOAD_SERIES.value, JobType.REMOTE_IMPORT.value}:
+            excluded.update(LIBRARY_SCAN_OR_RENAME)
+        return excluded
 
     async def _recover_interrupted(self) -> None:
-        """Jobs left RUNNING by an unclean shutdown. They are re-queued rather than failed:
-        nothing is known about how far they got, and every handler is idempotent."""
         async with get_sessionmaker()() as session:
             rows = (
                 (await session.execute(select(Job).where(Job.status == JobStatus.RUNNING)))
@@ -520,14 +625,15 @@ class QueueWorker:
                 await session.commit()
                 log.info("re-queued %d interrupted job(s)", len(rows))
 
-    # --- Running --------------------------------------------------------------------------
-
     async def _run_job(self, ctl: AsyncSession, job: Job) -> None:
-        # Resolved once per job. Every event this job emits carries it, including the
-        # progress ticks that fire several times a second.
-        self._current_title = await series_title_for(ctl, job.series_id)
-        self._current_payload = job_event_payload(job, self._current_title)
-        await publish(JOB_STARTED, self._current_payload)
+        job_id = job.id
+        title = self._active_titles.get(job_id)
+        if title is None and job_id not in self._active_titles:
+            title = await series_title_for(ctl, job.series_id)
+            self._active_titles[job_id] = title
+        payload = job_event_payload(job, title)
+        self._active_payloads[job_id] = payload
+        await publish(JOB_STARTED, payload)
         await publish_queue_state(ctl)
 
         if job.cancel_requested:
@@ -536,10 +642,10 @@ class QueueWorker:
 
         async with get_sessionmaker()() as work:
             ctx = JobContext(job, work, control=ctl, worker=self)
-            ctx.series_title = self._current_title
-            self._current = ctx
+            ctx.series_title = title
+            self._active_contexts[job_id] = ctx
             watchdog = asyncio.create_task(
-                self._watch_cancel(ctx), name=f"job-cancel-watch-{job.id}"
+                self._watch_cancel(ctx), name=f"job-cancel-watch-{job_id}"
             )
             unwound = False
             try:
@@ -548,8 +654,6 @@ class QueueWorker:
                 await handler(ctx)
                 await work.commit()
             except JobCanceled:
-                # The handler stopped early. Why it stopped decides the outcome below, so
-                # this must not be conflated with an admin's cancel.
                 await _safe_rollback(work)
                 unwound = True
             except asyncio.CancelledError:
@@ -564,14 +668,12 @@ class QueueWorker:
                 watchdog.cancel()
                 with suppress(asyncio.CancelledError):
                     await watchdog
-                self._current = None
+                self._active_contexts.pop(job_id, None)
 
             if ctx.cancel_requested:
                 await ctx.log(LogLevel.WARNING, "Canceled on request")
                 await self._finish(ctl, job, JobStatus.CANCELED)
             elif unwound and self._stopping:
-                # It stopped because the process is going away, not because anyone cancelled
-                # the work itself: hand it back to the next boot.
                 await self._requeue(ctl, job, "Interrupted by shutdown")
             elif unwound:
                 await ctx.log(LogLevel.WARNING, "Handler stopped early")
@@ -581,8 +683,6 @@ class QueueWorker:
                 await self._finish(ctl, job, JobStatus.SUCCEEDED)
 
     async def _watch_cancel(self, ctx: JobContext) -> None:
-        """Polls the row's `cancel_requested` on its own session so an admin's cancel reaches
-        a handler that is busy inside its own transaction."""
         sessionmaker = get_sessionmaker()
         while True:
             await asyncio.sleep(CANCEL_POLL_SECONDS)
@@ -598,33 +698,31 @@ class QueueWorker:
                 ctx.mark_cancelled()
                 return
 
-    # --- Transitions ----------------------------------------------------------------------
-
     async def _finish(self, ctl: AsyncSession, job: Job, status: JobStatus) -> None:
+        job_id = job.id
+        title = self._active_titles.get(job_id)
         job.status = status
         job.finished_at = utcnow()
         job.next_attempt_at = None
         if status == JobStatus.SUCCEEDED:
             job.progress_percent = 100.0
             job.error = None
-        await _safe_commit(ctl, f"finish job {job.id}")
+        await _safe_commit(ctl, f"finish job {job_id}")
 
-        self._current_payload = None
-        await publish(JOB_FINISHED, job_event_payload(job, self._current_title))
+        self._clear_active(job_id)
+        await publish(JOB_FINISHED, job_event_payload(job, title))
         await publish_queue_state(ctl)
 
     async def _fail(self, ctl: AsyncSession, job: Job, exc: BaseException) -> None:
         message = _describe(exc)
-        # This is the last chance to move the row out of RUNNING, so it must not itself
-        # depend on the control session being healthy — a broken one is one of the reasons
-        # a handler raises. Revive it before touching a single attribute of `job`: after a
-        # failed write every one of them is expired, and reading one here would leave the
-        # job RUNNING forever, invisible to both the queue page and the next boot's requeue.
+        job_id = _job_identity(job)
         if not await _revive(ctl, job):
-            await self._force_terminal(job, message)
+            await self._force_terminal(job, message, job_id=job_id)
             return
-        log.warning("job %s (%s) failed: %s", job.id, job.type, message)
-        ctl.add(JobLog(job_id=job.id, level=LogLevel.ERROR, message=message))
+        job_id = job.id
+        title = self._active_titles.get(job_id)
+        log.warning("job %s (%s) failed: %s", job_id, job.type, message)
+        ctl.add(JobLog(job_id=job_id, level=LogLevel.ERROR, message=message))
         job.error = message
 
         if job.attempts < job.max_attempts:
@@ -632,31 +730,28 @@ class QueueWorker:
             job.status = JobStatus.QUEUED
             job.finished_at = None
             job.next_attempt_at = in_seconds(delay)
-            await _safe_commit(ctl, f"retry job {job.id}")
-            self._current_payload = None
-            await publish(JOB_PROGRESS, job_event_payload(job, self._current_title))
+            await _safe_commit(ctl, f"retry job {job_id}")
+            self._clear_active(job_id)
+            await publish(JOB_PROGRESS, job_event_payload(job, title))
             await publish_queue_state(ctl)
             return
 
         await self._finish(ctl, job, JobStatus.FAILED)
 
-    async def _force_terminal(self, job: Job, message: str) -> None:
-        """Last resort: record the failure without the control session or the ORM instance.
-
-        Reached only when the row cannot be reloaded. Anything short of this leaves the job
-        RUNNING for good — the queue page shows it working forever and `_recover_interrupted`
-        is the only thing that would ever touch it again.
-        """
-        self._current_payload = None
-        job_id = _job_identity(job) or (self._current.job_id if self._current else None)
-        if job_id is None:  # pragma: no cover - identity is set for any persisted row
+    async def _force_terminal(
+        self, job: Job | None, message: str, *, job_id: str | None = None
+    ) -> None:
+        resolved_id = job_id or (_job_identity(job) if job is not None else None)
+        if resolved_id is not None:
+            self._clear_active(resolved_id)
+        if resolved_id is None:  # pragma: no cover - identity is set for any persisted row
             log.error("a job failed and could not be identified; it stays RUNNING: %s", message)
             return
         try:
             async with get_sessionmaker()() as rescue:
                 await rescue.execute(
                     update(Job)
-                    .where(Job.id == job_id)
+                    .where(Job.id == resolved_id)
                     .values(
                         status=JobStatus.FAILED,
                         error=message,
@@ -665,23 +760,24 @@ class QueueWorker:
                     )
                 )
                 await rescue.commit()
-            log.warning("job %s marked failed through a rescue session: %s", job_id, message)
+            log.warning("job %s marked failed through a rescue session: %s", resolved_id, message)
         except SQLAlchemyError:  # pragma: no cover - the database is gone
-            log.exception("job %s could not be marked failed; it stays RUNNING", job_id)
+            log.exception("job %s could not be marked failed; it stays RUNNING", resolved_id)
 
     async def _requeue(self, ctl: AsyncSession, job: Job, reason: str) -> None:
+        job_id = job.id
+        title = self._active_titles.get(job_id)
         job.status = JobStatus.QUEUED
         job.started_at = None
         job.finished_at = None
         job.next_attempt_at = None
         job.progress_percent = 0.0
         job.progress_message = ""
-        # The attempt never completed, so it should not count against max_attempts.
         job.attempts = max(0, job.attempts - 1)
-        ctl.add(JobLog(job_id=job.id, level=LogLevel.WARNING, message=reason))
-        await _safe_commit(ctl, f"requeue job {job.id}")
-        self._current_payload = None
-        await publish(JOB_PROGRESS, job_event_payload(job, self._current_title))
+        ctl.add(JobLog(job_id=job_id, level=LogLevel.WARNING, message=reason))
+        await _safe_commit(ctl, f"requeue job {job_id}")
+        self._clear_active(job_id)
+        await publish(JOB_PROGRESS, job_event_payload(job, title))
         await publish_queue_state(ctl)
 
 
@@ -803,7 +899,7 @@ async def start_worker(app: FastAPI | None = None) -> QueueWorker:
         _worker.start()
     if app is not None:
         app.state.queue_worker = _worker
-    log.info("queue worker started (concurrency=1)")
+    log.info("queue worker started (concurrency=%d)", _worker.concurrency)
     return _worker
 
 

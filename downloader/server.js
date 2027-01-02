@@ -10,6 +10,7 @@ const { extractDramaVideoUris } = require('./src/extractor');
 const { downloadDramaEpisodes } = require('./src/downloader');
 const { validateWatchUrl, isFreedramaUrl, parseFreedramaUrl } = require('./src/discovery');
 const freedrama = require('./src/freedrama');
+const { createConcurrencyPool, parseMaxConcurrency } = require('./src/profile-pool');
 const { createProgressReporter } = require('./src/progress');
 const { logEvent } = require('./src/log');
 
@@ -188,9 +189,11 @@ function startEventStream(req, res) {
   };
 }
 
-// Only one extraction may run at a time: each launches a full browser, and they
-// would fight over the shared Chrome profile that keeps the cf_clearance cookie.
-let extractionInFlight = false;
+// Bounded concurrency pool: up to DOWNLOADER_MAX_CONCURRENCY (default 2) browser
+// jobs may run in parallel, each with an isolated Chrome profile slot so jobs never
+// fight over a shared userDataDir or kill each other's browser.
+const MAX_CONCURRENCY = parseMaxConcurrency(process.env.DOWNLOADER_MAX_CONCURRENCY, 2);
+const workerPool = createConcurrencyPool({ maxConcurrency: MAX_CONCURRENCY });
 
 /**
  * GET /api/extract-stream?url=...
@@ -199,31 +202,40 @@ async function handleExtractStream(req, res, reqUrl) {
   const targetUrl = reqUrl.searchParams.get('url');
   if (!targetUrl) return sendJson(res, 400, { error: 'URL parameter is required.' });
 
-  if (extractionInFlight) {
+  const lease = workerPool.acquireSlot();
+  if (!lease) {
     return sendJson(res, 409, {
-      error: 'An extraction is already running. Wait for it to finish before starting another.'
+      error: 'All worker slots are busy. Wait for a running job to finish before starting another.'
     });
   }
-  extractionInFlight = true;
 
-  const stream = startEventStream(req, res);
-  stream.send('progress', { stage: 'init', message: 'Starting extraction process...' });
-
+  let profile = null;
+  let stream = null;
   try {
+    profile = workerPool.checkoutProfile(process.env.CHROME_USER_DATA_DIR, lease.slot);
+    stream = startEventStream(req, res);
+    stream.send('progress', { stage: 'init', message: 'Starting extraction process...' });
+
     const result = await extractDramaVideoUris(targetUrl, {
       signal: stream.signal,
+      userDataDir: profile.userDataDir,
       onProgress: progress => stream.send('progress', progress)
     });
 
     const sessionId = storeSession(result);
     stream.send('complete', toClientPayload(result, sessionId));
   } catch (err) {
-    if (!stream.signal.aborted) {
-      stream.send('extract_error', { message: err.message || 'An error occurred during extraction.' });
+    if (stream) {
+      if (!stream.signal.aborted) {
+        stream.send('extract_error', { message: err.message || 'An error occurred during extraction.' });
+      }
+    } else if (!res.headersSent) {
+      sendJson(res, 500, { error: err.message || 'Failed to prepare browser profile.' });
     }
   } finally {
-    extractionInFlight = false;
-    stream.close();
+    if (profile) profile.release();
+    lease.release();
+    if (stream) stream.close();
   }
 }
 
@@ -327,8 +339,8 @@ async function handleAcquire(req, res) {
   try { validateWatchUrl(payload.url); } catch {
     return sendJson(res, 400, { error: 'Use an HTTPS Dramafren provider URL.' });
   }
-  if (extractionInFlight) return sendJson(res, 409, { error: 'Worker busy.' });
-  extractionInFlight = true;
+  const lease = workerPool.acquireSlot();
+  if (!lease) return sendJson(res, 409, { error: 'Worker busy.' });
   const stream = startEventStream(req, res);
   const report = createProgressReporter(data => stream.send('progress', data));
   let phase = 'extracting';
@@ -338,28 +350,41 @@ async function handleAcquire(req, res) {
   try {
     if (isFreedramaUrl(payload.url)) {
       // A title whose own source is freedrama.ai (BlinkDrama, Melolo). Dramafren is not touched.
-      const summary = await freedrama.acquireFreedramaSeries(payload.url, {
-        baseDir: path.join(DOWNLOAD_DIR, payload.jobId),
-        signal: stream.signal,
-        concurrency: 1,
-        force: false,
-        onProgress: event => {
-          if (['downloading', 'episode_progress', 'episode_done', 'episode_skipped', 'episode_error'].includes(event.stage)) phase = 'downloading';
-          else if (event.stage === 'resolving') phase = 'extracting';
-          report(event);
-        }
-      });
-      if (!stream.signal.aborted) stream.send('complete', {
-        kind: 'complete', route: 'freedrama', cleanTitle: summary.cleanTitle,
-        failedCount: summary.failedCount, downloadedCount: summary.downloadedCount,
-        episodesTotal: summary.episodesTotal || summary.total, signedIn: summary.signedIn
-      });
+      const profile = workerPool.checkoutProfile(freedrama.freedramaProfileDir(), lease.slot);
+      try {
+        const summary = await freedrama.acquireFreedramaSeries(payload.url, {
+          baseDir: path.join(DOWNLOAD_DIR, payload.jobId),
+          userDataDir: profile.userDataDir,
+          signal: stream.signal,
+          concurrency: 1,
+          force: false,
+          onProgress: event => {
+            if (['downloading', 'episode_progress', 'episode_done', 'episode_skipped', 'episode_error'].includes(event.stage)) phase = 'downloading';
+            else if (event.stage === 'resolving') phase = 'extracting';
+            report(event);
+          }
+        });
+        if (!stream.signal.aborted) stream.send('complete', {
+          kind: 'complete', route: 'freedrama', cleanTitle: summary.cleanTitle,
+          failedCount: summary.failedCount, downloadedCount: summary.downloadedCount,
+          episodesTotal: summary.episodesTotal || summary.total, signedIn: summary.signedIn
+        });
+      } finally {
+        profile.release();
+      }
       return;
     }
-    const result = await extractDramaVideoUris(payload.url, {
-      signal: stream.signal,
-      onProgress: report
-    });
+    const profile = workerPool.checkoutProfile(process.env.CHROME_USER_DATA_DIR, lease.slot);
+    let result;
+    try {
+      result = await extractDramaVideoUris(payload.url, {
+        signal: stream.signal,
+        userDataDir: profile.userDataDir,
+        onProgress: report
+      });
+    } finally {
+      profile.release();
+    }
     phase = 'downloading';
     const summary = await downloadDramaEpisodes(result, {
       baseDir: path.join(DOWNLOAD_DIR, payload.jobId),
@@ -383,7 +408,7 @@ async function handleAcquire(req, res) {
       reason: failure.reason, durationMs: Date.now() - started });
     if (!stream.signal.aborted) stream.send('error', { kind: 'error', phase, ...failure });
   } finally {
-    extractionInFlight = false;
+    lease.release();
     stream.close();
   }
 }
@@ -404,29 +429,42 @@ async function handleDiscover(req, res) {
     stream.close();
     return;
   }
-  if (extractionInFlight) return sendJson(res,409,{error:'Worker busy'});
+  const lease = workerPool.acquireSlot();
+  if (!lease) return sendJson(res, 409, { error: 'Worker busy' });
   // Both optional: the job id only labels log lines, and the duration defaults to
   // DISCOVERY_MAX_DURATION_MS inside discovery.
   const jobId = /^[a-f0-9]{32}$/.test(payload.jobId || '') ? payload.jobId : undefined;
   const maxDurationMs = Number.isFinite(payload.maxDurationMs) && payload.maxDurationMs > 0
     ? Math.min(3_600_000, Math.max(1000, payload.maxDurationMs)) : undefined;
-  extractionInFlight=true;
-  const stream=startEventStream(req,res);
-  const started=Date.now();
-  logEvent('discover_start',{jobId});
+  const started = Date.now();
+  let profile = null;
+  let stream = null;
   try {
-    const result=await extractDramaVideoUris('https://dramafren.org/', {
-      signal:stream.signal,
-      onProgress: p => stream.send('progress',{kind:'progress',stage:'searching',provider:p.provider,language:p.language,message:p.message}),
-      discovery:{query:payload.query,sourceUrl:payload.sourceUrl,languages:payload.languages || ['es','en'],jobId,maxDurationMs}
+    profile = workerPool.checkoutProfile(process.env.CHROME_USER_DATA_DIR, lease.slot);
+    stream = startEventStream(req, res);
+    logEvent('discover_start', { jobId });
+    const result = await extractDramaVideoUris('https://dramafren.org/', {
+      signal: stream.signal,
+      userDataDir: profile.userDataDir,
+      onProgress: p => stream.send('progress', { kind: 'progress', stage: 'searching', provider: p.provider, language: p.language, message: p.message }),
+      discovery: { query: payload.query, sourceUrl: payload.sourceUrl, languages: payload.languages || ['es', 'en'], jobId, maxDurationMs }
     });
-    stream.send('complete',{kind:'complete',...result,timedOut:Boolean(result.timedOut)});
-    logEvent('discover_end',{jobId,outcome:result.timedOut ? 'timed_out' : 'complete',durationMs:Date.now()-started,
-      candidatesCount:result.candidates?.length || 0,errorsCount:result.errors?.length || 0,timedOut:Boolean(result.timedOut)});
+    stream.send('complete', { kind: 'complete', ...result, timedOut: Boolean(result.timedOut) });
+    logEvent('discover_end', { jobId, outcome: result.timedOut ? 'timed_out' : 'complete', durationMs: Date.now() - started,
+      candidatesCount: result.candidates?.length || 0, errorsCount: result.errors?.length || 0, timedOut: Boolean(result.timedOut) });
   } catch (err) {
-    logEvent('discover_end',{jobId,outcome:stream.signal.aborted ? 'cancelled' : 'error',reason:err.message,durationMs:Date.now()-started});
-    if (!stream.signal.aborted) stream.send('error',{kind:'error',message:'Search failed.'});
-  } finally {extractionInFlight=false;stream.close();}
+    const aborted = Boolean(stream && stream.signal.aborted);
+    logEvent('discover_end', { jobId, outcome: aborted ? 'cancelled' : 'error', reason: err.message, durationMs: Date.now() - started });
+    if (stream) {
+      if (!aborted) stream.send('error', { kind: 'error', message: 'Search failed.' });
+    } else if (!res.headersSent) {
+      sendJson(res, 500, { error: 'Search failed.' });
+    }
+  } finally {
+    if (profile) profile.release();
+    lease.release();
+    if (stream) stream.close();
+  }
 }
 
 /**
@@ -615,7 +653,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (pathname === '/api/health') {
-      return sendJson(res, 200, { status: 'ok', downloadDir: DOWNLOAD_DIR, sessions: sessions.size });
+      return sendJson(res, 200, { status: 'ok', downloadDir: DOWNLOAD_DIR, sessions: sessions.size, activeJobs: workerPool.activeCount, maxConcurrency: workerPool.maxConcurrency });
     }
     // Health is public for Docker; all other API calls require the internal credential
     // whenever this engine is deployed as part of Dramatarr.
@@ -692,4 +730,4 @@ function start() {
 
 if (require.main === module) start();
 
-module.exports = { server, start, sessions };
+module.exports = { server, start, sessions, workerPool };

@@ -86,8 +86,18 @@ function applyJob(client: QueryClient, job: Job): void {
   )
 
   client.setQueryData<QueueState>(adminKeys.queue(), (state) => {
-    if (!state || state.current === null || state.current.id !== job.id) return state
-    return { ...state, current: job }
+    if (!state) return state
+    const hasCurrent = state.current !== null && state.current.id === job.id
+    const activeList = state.active
+    const hasActive = Array.isArray(activeList) && activeList.some((item) => item.id === job.id)
+    if (!hasCurrent && !hasActive) return state
+    return {
+      ...state,
+      current: hasCurrent ? job : state.current,
+      ...(hasActive
+        ? { active: activeList.map((item) => (item.id === job.id ? job : item)) }
+        : {}),
+    }
   })
 }
 
