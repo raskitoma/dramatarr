@@ -211,7 +211,9 @@ async def _run_search(db, row, monkeypatch, candidates, *, review=False):
     await db.commit()
     seen = {}
 
-    async def events(ctx, operation, body):
+    async def events(ctx, operation, body, *, overall_timeout=None):
+        assert overall_timeout == get_settings().discovery_timeout_seconds
+        assert body.get("jobId") == job.id
         seen.update(operation=operation, body=body)
         yield {"kind": "complete", "candidates": candidates, "errors": []}
 

@@ -271,7 +271,12 @@ async def handle_find_source(ctx: JobContext) -> None:
             **ctx.job.payload,
             "acquisition": {"stage": "search_failed", "candidatesCount": 0, "timedOut": True},
         }
-        await ctx.progress(100, "FreeDrama source resolution timed out" if route == ROUTE_FREEDRAMA else "Dramafren search timed out")
+        await ctx.progress(
+            100,
+            "FreeDrama source resolution timed out"
+            if route == ROUTE_FREEDRAMA
+            else "Dramafren search timed out",
+        )
         raise
     if result is None:
         raise AppError("REMOTE_IMPORT_FAILED", "Search ended without confirmation", 502)
